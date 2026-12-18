@@ -364,8 +364,6 @@ pthread_mutex_t sim_asynch_lock;
 /* sim_async_wake is initialized in AIO_INIT with an assigned clock */
 pthread_cond_t sim_asynch_wake;
 
-pthread_mutex_t sim_timer_lock     = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t sim_timer_wake      = PTHREAD_COND_INITIALIZER;
 pthread_t sim_asynch_main_threadid;
 UNIT * volatile sim_asynch_queue;
 t_bool sim_asynch_enabled = TRUE;
@@ -1515,10 +1513,6 @@ static const char simh_help1[] =
       " exclusive.\n"
 #define HLP_SET_CLOCK "*Commands SET Clock"
       "3Clock\n"
-#if defined (SIM_ASYNCH_CLOCKS)
-      "+SET CLOCK asynch            enable asynchronous clocks\n"
-      "+SET CLOCK noasynch          disable asynchronous clocks\n"
-#endif
       "+SET CLOCK nocatchup         disable catchup clock ticks\n"
       "+SET CLOCK catchup           enable catchup clock ticks\n"
       "+SET CLOCK calib{=n%%}        specify idle calibration skip %%\n"
@@ -6370,8 +6364,7 @@ if ((flag == sim_asynch_enabled)                && /* already enabled/disabled? 
 sim_asynch_enabled = flag;
 sim_asynch_latency_nanos = latency_nanos;
 sim_asynch_latency = latency;
-AIO_SET_INTERRUPT_LATENCY((int32)sim_timer_inst_per_sec()); 
-sim_timer_change_asynch ();
+AIO_SET_INTERRUPT_LATENCY((int32)sim_timer_inst_per_sec());
 if (sim_asynch_enabled)
     return sim_messagef (SCPE_OK, "Asynchronous I/O enabled, %s=%d%s\n", 
                                   sim_asynch_latency_nanos ? "MAX_TIME" : "MAX_INSTRUCTIONS", sim_asynch_latency, sim_asynch_latency_nanos ? "ns" : "");
@@ -7326,9 +7319,6 @@ if (1) {
     fprintf (st, "\n        Asynchronous I/O support (%s)", AIO_QUEUE_MODE);
     if (sim_asynch_enabled == FALSE)
         fprintf (st, "\n        Asynchronous I/O is disabled");
-#endif
-#if defined (SIM_ASYNCH_CLOCKS)
-    fprintf (st, "\n        Asynchronous Clock support");
 #endif
 #if defined (SIM_FRONTPANEL_VERSION)
     fprintf (st, "\n        FrontPanel API Version %d", SIM_FRONTPANEL_VERSION);

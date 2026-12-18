@@ -176,21 +176,18 @@ PNG_ROUTINE(png_const_charp, zlibVersion,
 #endif /* !defined(DEFINING_PNG_ARRAY) */
 #endif /* PNG_H */
 
+#if defined(_WIN32)
+typedef int clockid_t;
+#endif /* defined(_WIN32) */
+
 /* Asynch/Threaded I/O support */
 
 #if defined (SIM_ASYNCH_IO)
 #include <pthread.h>
 
-#define SIM_ASYNCH_CLOCKS 1
-
-#if defined(_WIN32)
-typedef int clockid_t;
-#endif /* defined(_WIN32) */
 extern clockid_t sim_idle_clock;
 extern pthread_mutex_t sim_asynch_lock;
 extern pthread_cond_t sim_asynch_wake;
-extern pthread_mutex_t sim_timer_lock;
-extern pthread_cond_t sim_timer_wake;
 extern t_bool sim_timer_event_canceled;
 extern pthread_t sim_asynch_main_threadid;
 extern UNIT * volatile sim_asynch_queue;
@@ -264,8 +261,6 @@ extern int32 sim_asynch_inst_latency;
     do {                                                          \
       pthread_mutex_destroy(&sim_asynch_lock);                    \
       pthread_cond_destroy(&sim_asynch_wake);                     \
-      pthread_mutex_destroy(&sim_timer_lock);                     \
-      pthread_cond_destroy(&sim_timer_wake);                      \
       } while (0)
 #define AIO_QUEUE_CHECK(que, lock)                              \
     do {                                                        \
