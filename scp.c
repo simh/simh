@@ -369,10 +369,10 @@ pthread_cond_t sim_timer_wake      = PTHREAD_COND_INITIALIZER;
 pthread_t sim_asynch_main_threadid;
 UNIT * volatile sim_asynch_queue;
 t_bool sim_asynch_enabled = TRUE;
-//volatile int32 sim_asynch_check;
-int32 sim_asynch_check;
-int32 sim_asynch_latency = 4000;      /* 4 usec interrupt latency */
-int32 sim_asynch_inst_latency = 20;   /* assume 5 mip simulator */
+volatile int32 sim_asynch_check;
+t_bool sim_asynch_latency_nanos = FALSE;/* False->Instructions, True->Nano Seconds */
+int32 sim_asynch_latency = 20;        /* assume 5 mip simulator */
+int32 sim_asynch_inst_latency = 20;
 
 int sim_aio_update_queue (void)
 {
@@ -452,7 +452,10 @@ if (0 > --sim_asynch_check) {
 
 void sim_aio_set_interrupt_latency (int32 instpersec)
 {
-sim_asynch_inst_latency = (int32)((((double)(instpersec))*sim_asynch_latency)/1000000000);
+if (sim_asynch_latency_nanos)
+    sim_asynch_inst_latency = (int32)((((double)(instpersec))*sim_asynch_latency)/1000000000);
+else
+    sim_asynch_inst_latency = sim_asynch_latency;
 if (sim_asynch_inst_latency == 0)
     sim_asynch_inst_latency = 1;
 }
@@ -1560,6 +1563,9 @@ static const char simh_help1[] =
       "3Asynch\n"
       "+SET ASYNCH                  enable asynchronous I/O\n"
       "+SET NOASYNCH                disable asynchronous I/O\n"
+      "4Maximum Latency specification\n"
+      "+SET ASYNCH MAX_INSTR=n      Instruction based maximum delay\n"
+      "+SET ASYNCH MAX_TIME=x       Nano Second based maximum delay\n"
 #define HLP_SET_ENVIRON "*Commands SET Environment"
       "3Environment\n"
       "4Explicitily Changing a Variable\n"
@@ -6318,11 +6324,35 @@ return SCPE_OK;
 
 t_stat sim_set_asynch (int32 flag, CONST char *cptr)
 {
-if (cptr && (*cptr != 0))                               /* now eol? */
-    return SCPE_2MARG;
 #ifdef SIM_ASYNCH_IO
-if (flag == sim_asynch_enabled)                         /* already set correctly? */
-    return SCPE_OK;
+char gbuf[CBUFSIZE];
+int32 latency = sim_asynch_latency;
+t_bool latency_nanos = sim_asynch_latency_nanos;
+t_stat r;
+
+if (cptr && (*cptr != 0) && (flag == 0))                /* now eol? */
+    return SCPE_2MARG;
+if (flag == 1) {
+    cptr = get_glyph (cptr, gbuf, '=');                     /* get glob/dev/unit */
+    if ((flag == 1) && (gbuf[0] != '\0') &&
+        (MATCH_CMD (gbuf, "MAX_TIME") != 0) && 
+        (MATCH_CMD (gbuf, "MAX_INSTRUCTIONS") != 0))
+        return sim_messagef (SCPE_ARG, "Invalid Asynch parameter: %s\n", gbuf);
+    else
+        {
+        if (gbuf[0]) {
+            if (MATCH_CMD (gbuf, "MAX_INSTRUCTIONS") == 0)
+                latency_nanos =  FALSE;
+            else
+                latency_nanos =  TRUE;
+            cptr = get_glyph (cptr, gbuf, '=');                 /* get glob/dev/unit */
+            latency = (int32) get_uint (gbuf, 0, 1000000, &r);
+            if ((r != SCPE_OK) || (latency == 0))                   /* error? */
+                return sim_messagef (SCPE_ARG, "Invalid Asynch Latency Setting: %s=%s\n", 
+                                               latency_nanos ? "MAX_TIME" : "MAX_INSTRUCTIONS", gbuf);
+            }
+        }
+    }
 if (1) {
     uint32 i;
     DEVICE *dptr;
@@ -6333,24 +6363,20 @@ if (1) {
             return sim_messagef (SCPE_ALATT, "Can't change asynch mode with %s device attached\n", dptr->name);
         }
     }
+if ((flag == sim_asynch_enabled)                && /* already enabled/disabled? */
+    (latency_nanos == sim_asynch_latency_nanos) && 
+    (latency == sim_asynch_latency))
+    return SCPE_OK;
 sim_asynch_enabled = flag;
+sim_asynch_latency_nanos = latency_nanos;
+sim_asynch_latency = latency;
+AIO_SET_INTERRUPT_LATENCY((int32)sim_timer_inst_per_sec()); 
 sim_timer_change_asynch ();
-if (1) {
-    uint32 i, j;
-    DEVICE *dptr;
-    UNIT *uptr;
-
-    /* Call unit flush routines to report asynch status change to device layer */
-    for (i = 1; (dptr = sim_devices[i]) != NULL; i++) { /* flush attached files */
-        for (j = 0; j < dptr->numunits; j++) {          /* if not buffered in mem */
-            uptr = dptr->units + j;
-            if ((uptr->flags & UNIT_ATT) &&             /* attached, */
-                (uptr->io_flush))                       /* unit specific flush routine */
-                uptr->io_flush (uptr);
-            }
-        }
-    }
-return sim_messagef (SCPE_OK, "Asynchronous I/O %sabled\n", sim_asynch_enabled ? "en" : "dis");
+if (sim_asynch_enabled)
+    return sim_messagef (SCPE_OK, "Asynchronous I/O enabled, %s=%d%s\n", 
+                                  sim_asynch_latency_nanos ? "MAX_TIME" : "MAX_INSTRUCTIONS", sim_asynch_latency, sim_asynch_latency_nanos ? "ns" : "");
+else
+    return sim_messagef (SCPE_OK, "Asynchronous I/O disabled\n");
 #else
 return sim_messagef (SCPE_NOFNC, "Asynchronous I/O is not available in this simulator\n");
 #endif
@@ -6363,10 +6389,14 @@ t_stat sim_show_asynch (FILE *st, DEVICE *dptr, UNIT *uptr, int32 flag, CONST ch
 if (cptr && (*cptr != 0))
     return SCPE_2MARG;
 #ifdef SIM_ASYNCH_IO
-fprintf (st, "Asynchronous I/O is %sabled, %s\n", (sim_asynch_enabled) ? "en" : "dis", AIO_QUEUE_MODE);
-#if defined(SIM_ASYNCH_CLOCKS)
-fprintf (st, "Asynchronous Clock is %sabled\n", (sim_asynch_timer) ? "en" : "dis");
-#endif
+if (sim_asynch_enabled) {
+    fprintf (st, "Asynchronous I/O is enabled, %s\n", AIO_QUEUE_MODE);
+    if (sim_asynch_latency_nanos)
+        fprintf (st, "Asynchronous Interrupt Latency is %d ns (about %d %s)\n", sim_asynch_latency, sim_asynch_inst_latency, sim_vm_interval_units);
+    else
+        fprintf (st, "Maximum Asynchronous Interrupt Latency is %d %s\n", sim_asynch_latency, sim_vm_interval_units);    }
+else
+    fprintf (st, "Asynchronous I/O is disabled, %s\n", AIO_QUEUE_MODE);
 #else
 fprintf (st, "Asynchronous I/O is not available in this simulator\n");
 #endif
