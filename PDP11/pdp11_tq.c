@@ -1480,7 +1480,9 @@ switch (cmd) {                                          /* case on command */
             return SCPE_OK;
             }
         res->sts = tq_map_status (uptr, res->io_status);
-        if ((res->io_status != MTSE_OK) && (res->io_status != MTSE_TMK) && (res->io_status != MTSE_BOT) && (res->io_status != MTSE_LEOT))
+        if ((res->io_status != MTSE_OK) && (res->io_status != MTSE_TMK) && 
+            (res->io_status != MTSE_BOT) && (res->io_status != MTSE_LEOT) && 
+            (res->io_status != MTSE_EOM))
             return tq_mot_err (uptr, 0);                /* log, end */
         sim_debug (DBG_REQ, &tq_dev, "Position Done: mdf=0x%04X, nrec=%d, ntmk=%d, skrec=%d, sktmk=%d, skobj=%d\n", 
                             mdf, nrec, ntmk, res->skrec, res->sktmk, res->objupd);
