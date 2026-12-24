@@ -1,6 +1,6 @@
 image:
   - macos-monterey
-  - Ubuntu1604
+  - Ubuntu2204
   - Visual Studio 2015
 
 platform:
