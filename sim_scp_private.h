@@ -180,10 +180,41 @@ PNG_ROUTINE(png_const_charp, zlibVersion,
 typedef int clockid_t;
 #endif /* defined(_WIN32) */
 
+#if !defined (WAKE_RECORD_COUNT)
+#define WAKE_RECORD_COUNT 100000
+typedef struct async_wake_time {
+    t_uint64        wake_count;
+    t_uint64        wakeup_count;
+    struct timespec wake_time;
+    } AWAKE;
+extern AWAKE *async_wake_activity;
+
+#define WAKEUP_RECORD_COUNT 100000
+extern AWAKE *async_wakeup_activity;
+
+#define EVENT_RECORD_COUNT 100000
+typedef struct async_event_time {
+    t_uint64        event_count;
+    t_uint64        wake_count;
+    struct timespec event_time;
+    UNIT            *unit;
+    t_bool          idle_wait;
+    } AEVENT;
+extern AEVENT *async_event_activity;
+#endif /* !defined (WAKE_RECORD_COUNT) */
+
 /* Asynch/Threaded I/O support */
 
 #if defined (SIM_ASYNCH_IO)
 #include <pthread.h>
+
+/* AIO_EVENT_RECORDING adds some overheat tracking asynchronous events. */
+/* For now, we record these activities to track down possible odd       */
+/* behaviors.  This may be disabled in the future since it is only      */
+/* useful for deep debugging of the asynchronous activities.            */
+#if !defined (DONT_DO_AIO_EVENT_RECORDING)
+#define AIO_EVENT_RECORDING 1
+#endif
 
 extern clockid_t sim_idle_clock;
 extern pthread_mutex_t sim_asynch_lock;
@@ -195,6 +226,45 @@ extern volatile t_bool sim_idle_wait;
 extern volatile int32 sim_asynch_check;
 extern int32 sim_asynch_latency;
 extern int32 sim_asynch_inst_latency;
+extern volatile t_uint64 sim_asynch_event_count;
+extern volatile t_uint64 sim_asynch_wake_count;
+extern volatile t_uint64 sim_asynch_wakeup_count;
+
+#if defined (AIO_EVENT_RECORDING)
+#define AIO_RECORD_WAKE                                                                     \
+    do {                                                                                    \
+      AWAKE *awp = &async_wake_activity[++sim_asynch_wake_count%WAKE_RECORD_COUNT];         \
+                                                                                            \
+      awp->wake_count = sim_asynch_wake_count;                                        \
+      awp->wakeup_count = sim_asynch_wakeup_count;                                          \
+      clock_gettime (sim_idle_clock, &awp->wake_time);                                      \
+      } while (0)
+
+#define AIO_RECORD_WAKEUP(now)                                                              \
+    do {                                                                                    \
+      AWAKE *awp = &async_wakeup_activity[++sim_asynch_wakeup_count%WAKEUP_RECORD_COUNT];   \
+                                                                                            \
+      awp->wake_count = sim_asynch_wake_count;                                              \
+      awp->wakeup_count = sim_asynch_wakeup_count;                                          \
+      awp->wake_time = *now;                                                                \
+      } while (0)
+
+#define AIO_RECORD_EVENT(uptr)                                                          \
+    do {                                                                                \
+      AEVENT *aep = &async_event_activity[++sim_asynch_event_count%EVENT_RECORD_COUNT]; \
+                                                                                        \
+      aep->event_count = sim_asynch_event_count;                                        \
+      aep->wake_count = sim_asynch_wake_count;                                          \
+      clock_gettime (sim_idle_clock, &aep->event_time);                                 \
+      aep->unit = uptr;                                                                 \
+      aep->idle_wait = sim_idle_wait;                                                   \
+      } while (0)
+#else /* ! defined (AIO_EVENT_RECORDING) */
+#define AIO_RECORD_WAKE
+#define AIO_RECORD_WAKEUP(now)
+#define AIO_RECORD_EVENT(uptr)
+#endif
+
 
 /* Thread local storage */
 #if defined(thread_local)
@@ -339,6 +409,7 @@ extern int32 sim_asynch_inst_latency;
     if (!pthread_equal ( pthread_self(), sim_asynch_main_threadid )) { \
       sim_debug (SIM_DBG_AIO_QUEUE, sim_dflt_dev, "Lock Based Queueing Asynch event for %s after %d %s\n", sim_uname(uptr), event_time, sim_vm_interval_units);\
       AIO_LOCK;                                                        \
+      AIO_RECORD_EVENT(uptr);                                          \
       if (uptr->a_next) {                       /* already queued? */  \
         uptr->a_activate_call = sim_activate_abs;                      \
         uptr->a_event_time = MIN (uptr->a_event_time, event_time);     \
@@ -349,6 +420,7 @@ extern int32 sim_asynch_inst_latency;
         sim_asynch_queue = uptr;                                       \
       }                                                                \
       if (sim_idle_wait) {                                             \
+        AIO_RECORD_WAKE;                                               \
         if (sim_deb) {  /* only while debug do lock/unlock overhead */ \
           AIO_UNLOCK;                                                  \
           sim_debug (TIMER_DBG_IDLE, &sim_timer_dev, "wakeup from idle due to async event on %s after %d %s\n", sim_uname(uptr), event_time, sim_vm_interval_units);\

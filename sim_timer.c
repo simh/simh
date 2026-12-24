@@ -161,6 +161,9 @@ return real_sim_os_ms_sleep (msec);
 
 t_bool sim_idle_enab = FALSE;                       /* global flag */
 volatile t_bool sim_idle_wait = FALSE;              /* global flag */
+AWAKE *async_wake_activity = NULL;
+AWAKE *async_wakeup_activity = NULL;
+AEVENT *async_event_activity = NULL;
 
 uint32 sim_vm_initial_ips = SIM_INITIAL_IPS;
 
@@ -252,7 +255,6 @@ UNIT sim_timer_units[SIM_NTIMERS+1];/* Clock assist units                       
 
 static t_bool sim_catchup_ticks = TRUE;
 
-
 /* Forward Declarations */
 
 static double _timespec_to_double (struct timespec *time);
@@ -336,10 +338,6 @@ if (pthread_cond_timedwait_relative_np (&sim_asynch_wake, &sim_asynch_lock, &tim
     timedout = TRUE;
 sim_idle_wait = FALSE;
 pthread_mutex_unlock (&sim_asynch_lock);
-if (!timedout)
-    sim_asynch_check = 0;               /* force check of asynch queue now */
-if (!timedout)
-    sim_asynch_check = 0;               /* force check of asynch queue now */
 #else /* !defined (HAS_PTHREAD_TIMEDWAIT_RELATIVE) */
 timeout_time.tv_nsec += 1000000*msec;
 if (timeout_time.tv_nsec >= 1000000000) {
@@ -352,12 +350,13 @@ if (pthread_cond_timedwait (&sim_asynch_wake, &sim_asynch_lock, &timeout_time))
     timedout = TRUE;
 sim_idle_wait = FALSE;
 pthread_mutex_unlock (&sim_asynch_lock);
+#endif /* !defined (HAS_PTHREAD_TIMEDWAIT_RELATIVE) */
 if (!timedout)
     sim_asynch_check = 0;               /* force check of asynch queue now */
-#endif /* !defined (HAS_PTHREAD_TIMEDWAIT_RELATIVE) */
 clock_gettime(sim_idle_clock, &end_time);
 if (!timedout) {
     AIO_UPDATE_QUEUE;
+    AIO_RECORD_WAKEUP(&end_time);
     }
 delta_ms = (_timespec_to_double (&end_time) - start_time) * 1000.0;
 /* a NTP or other system time adjustment might have taken place   */
@@ -796,6 +795,42 @@ static t_bool _sim_wallclock_cancel (UNIT *uptr);
 static t_bool _sim_wallclock_is_active (UNIT *uptr);
 t_stat sim_timer_show_idle_mode (FILE* st, UNIT* uptr, int32 val, CONST void *  desc);
 
+/* Event Recording Analysis */
+
+static void _sim_event_analysis (FILE* st)
+{
+#if defined (AIO_EVENT_RECORDING)
+int i, j, wakes = 0, wakeups = 0;
+double total_delta = 0.0, max_delta = 0.0;
+
+/* Count Asynchronous Idle Wake Events */
+for (i = 0; i < WAKE_RECORD_COUNT; i++) {
+    if (async_wake_activity[i].wake_count) {
+        ++wakes;
+        for (j = 0; j < WAKEUP_RECORD_COUNT; j++) {
+            double delta;
+            if (async_wakeup_activity[j].wakeup_count != 
+                async_wake_activity[i].wake_count)
+                continue;
+            ++wakeups;
+            delta = _timespec_to_double (&async_wakeup_activity[i].wake_time) -
+                    _timespec_to_double (&async_wake_activity[i].wake_time);
+            total_delta += delta;
+            if (delta > max_delta)
+                max_delta = delta;
+            }
+        }
+    }
+fprintf (st, "Asynch Events:        %s\n", sim_fmt_numeric ((double)sim_asynch_event_count));
+fprintf (st, "Asynch Wake Attempts: %s\n", sim_fmt_numeric ((double)sim_asynch_wake_count));
+fprintf (st, "Asynch Idle Wakeups:  %s\n", sim_fmt_numeric ((double)sim_asynch_wakeup_count));
+if (wakeups > 0) {
+    fprintf (st, "Total Wakeup Delay:   %f seconds\n", total_delta);
+    fprintf (st, "Average Wakeup Delay: %f seconds (%f milliseconds)\n", total_delta/wakeups, 1000.0 * (total_delta/wakeups));
+    fprintf (st, "Maximum Wakeup Delay: %f seconds (%f milliseconds)\n", max_delta, 1000.0 * max_delta);
+    }
+#endif /* defined (AIO_EVENT_RECORDING) */
+}
 
 /* OS independent clock calibration package */
 
@@ -1058,8 +1093,8 @@ if ((last_idle_pct == 0) && (delta_rtime != 0)) {
         sim_idle_cyc_sleep = (uint32)((new_gtime - rtc->gtime) / (delta_rtime / sim_idle_rate_ms));
     }
 if (catchup_ticks_curr > 0) {
-    /* When catchup ticks have occurred, we merely needs 
-    /* to divide the number of instructions actually executed 
+    /* When catchup ticks have occurred, we merely needs */
+    /* to divide the number of instructions actually executed */
     /* by the clock rate. */
     new_currd = (int32)((new_gtime - rtc->gtime)/ticksper);
     /* avoid excessive swings in the calibrated result */
@@ -1190,6 +1225,11 @@ sim_debug (SIM_DBG_INIT, &sim_scp_dev, "sim_timer_init() Idle Rate Milliseconds:
                                                                   (sim_idle_rate_ms < sim_os_clock_resoluton_ms) ? "Should be >= Host Clock Resolution" : "");
 sim_debug (SIM_DBG_INIT, &sim_scp_dev, "sim_timer_init() Host Clock Resolution:         %u ms %s\n", sim_os_clock_resoluton_ms, 
                                                                   (sim_os_clock_resoluton_ms == 0) ? "Shouldn't be 0" : "");
+#if defined (AIO_EVENT_RECORDING)
+async_wake_activity = (AWAKE *)calloc (WAKE_RECORD_COUNT, sizeof (*async_wake_activity));
+async_wakeup_activity = (AWAKE *)calloc (WAKEUP_RECORD_COUNT, sizeof (*async_wakeup_activity));
+async_event_activity = (AEVENT *)calloc (EVENT_RECORD_COUNT, sizeof (*async_event_activity));
+#endif  /* defined (AIO_EVENT_RECORDING) */
 return ((sim_idle_rate_ms == 0) || (sim_os_clock_resoluton_ms == 0));
 }
 
@@ -1223,6 +1263,7 @@ if (sim_timer_calib_enabled)
 if (sim_idle_enab) {
     fprintf (st, "Idling:                         Enabled\n");
     fprintf (st, "Time before Idling starts:      %d seconds\n", sim_idle_stable);
+    fprintf (st, "Idle Wake OS Clock Source:      %s\n", (sim_idle_clock == CLOCK_REALTIME) ? "CLOCK_REALTIME" : "CLOCK_MONOTONIC");
     if (sim_idle_backward_jumps) {
         fprintf (st, "Backward Time Jumps while Idle: %u\n", sim_idle_backward_jumps);
         fprintf (st, "Total Backward Adjustments:     %s milliseconds\n", sim_fmt_numeric (-sim_idle_backward_total));
@@ -1407,6 +1448,7 @@ for (tmr=clocks=0; tmr<=SIM_NTIMERS; ++tmr) {
     }
 if (clocks == 0)
     fprintf (st, "%s clock device is not specified, co-scheduling is unavailable\n", sim_name);
+_sim_event_analysis (st);
 return SCPE_OK;
 }
 

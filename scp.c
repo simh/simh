@@ -355,7 +355,9 @@ DEVICE sim_scp_dev = {
     scp_debug, NULL, NULL, NULL, NULL, NULL,
     sim_scp_description};
 
-static volatile t_uint64 sim_asynch_event_count = 0;
+volatile t_uint64 sim_asynch_event_count = 0;
+volatile t_uint64 sim_asynch_wake_count = 0;
+volatile t_uint64 sim_asynch_wakeup_count = 0;
 static t_uint64 sim_processed_event_count = 0;
 /* Asynch I/O support */
 #if defined (SIM_ASYNCH_IO)
@@ -417,7 +419,7 @@ if (sim_asynch_enabled == FALSE) {
     snprintf (buf, sizeof (buf), "sim_aio_activate() called with ASYNCH Disabled for %s\n", sim_uname(uptr));
     SIM_SCP_ABORT (buf);
     }
-++sim_asynch_event_count;
+AIO_RECORD_EVENT(uptr);
 sim_debug (SIM_DBG_AIO_QUEUE, &sim_scp_dev, "Lock Free Queueing Asynch event for %s after %d %s\n", sim_uname(uptr), event_time, sim_vm_interval_units);
 if (uptr->a_next) {
     uptr->a_activate_call = sim_activate_abs;
@@ -436,6 +438,7 @@ AIO_IUNLOCK;
 sim_asynch_check = 0;                             /* try to force check */
 if (sim_idle_wait) {
     sim_debug (TIMER_DBG_IDLE, &sim_timer_dev, "wakeup from idle due to async event on %s after %d %s\n", sim_uname(uptr), event_time, sim_vm_interval_units);
+    AIO_RECORD_WAKE;
     pthread_cond_signal (&sim_asynch_wake);
     }
 }
@@ -5194,6 +5197,10 @@ if (!ap) {                              /* no environment variable found? */
         }
     else if (!strcmp ("SIM_ASYNC_EVENTS", gbuf)) {
         sprintf (rbuf, "%s", sim_fmt_numeric ((double)sim_asynch_event_count));
+        ap = rbuf;
+        }
+    else if (!strcmp ("SIM_ASYNC_IDLE_WAKEUPS", gbuf)) {
+        sprintf (rbuf, "%s", sim_fmt_numeric ((double)sim_asynch_wakeup_count));
         ap = rbuf;
         }
     else if (!strcmp ("SIM_PROCESSED_EVENTS", gbuf)) {
