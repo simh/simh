@@ -6355,13 +6355,18 @@ if (flag == 1) {
         }
     }
 if (1) {
-    uint32 i;
+    int32 i;
     DEVICE *dptr;
 
-    for (i = 1; (dptr = sim_devices[i]) != NULL; i++) { /* flush attached files */
-        if ((DEV_TYPE(dptr) == DEV_ETHER) &&
-            (dptr->units->flags & UNIT_ATT))
-            return sim_messagef (SCPE_ALATT, "Can't change asynch mode with %s device attached\n", dptr->name);
+    for (i = 1; (dptr = sim_devices[i]) != NULL; i++) { /* find attached files */
+        uint32 j;
+
+        if ((DEV_TYPE(dptr) == DEV_ETHER) || (DEV_TYPE(dptr) == DEV_DISK)) {
+            for (j = 0; j < dptr->numunits; j++)
+                if ((dptr->units[j].flags & UNIT_ATTABLE) &&
+                    (dptr->units[j].flags & UNIT_ATT))
+                    return sim_messagef (SCPE_ALATT, "Can't change asynch mode with %s attached\n", sim_uname (&dptr->units[j]));
+            }
         }
     }
 if ((flag == sim_asynch_enabled)                && /* already enabled/disabled? */
