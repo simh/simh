@@ -84,10 +84,11 @@
 
 #define XQ_QUE_MAX           500                        /* read queue size in packets */
 #define XQ_FILTER_MAX         14                        /* number of filters allowed */
+#define XQ_DEFAULT_SERVICE_INTERVAL  100                /* polling interval - X per second */
 #if defined(SIM_ASYNCH_IO) && defined(USE_READER_THREAD)
 #define XQ_SERVICE_INTERVAL  0                          /* polling interval - No Polling with Asynch I/O */
 #else
-#define XQ_SERVICE_INTERVAL  100                        /* polling interval - X per second */
+#define XQ_SERVICE_INTERVAL  XQ_DEFAULT_SERVICE_INTERVAL/* polling interval - X per second */
 #endif
 #define XQ_SYSTEM_ID_SECS    540                        /* seconds before system ID timer expires */
 #define XQ_STARTUP_DELAY      20                        /* instruction delay before receiver starts */
@@ -307,7 +308,7 @@ struct xq_device {
   ETH_PACK          write_buffer;
   ETH_QUE           ReadQ;
   int32             idtmr;                              /* countdown for ID Timer */
-  uint32            must_poll;                          /* receiver must poll instead of counting on asynch polls */
+  t_bool            must_poll;                          /* receiver must poll instead of counting on asynch polls */
   t_bool            initialized;                        /* flag for one time initializations */
 };
 

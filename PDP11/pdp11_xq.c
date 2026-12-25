@@ -412,7 +412,7 @@ REG xqa_reg[] = {
   { GRDATA ( RBINDX, xqa.rbindx, XQ_RDX, 32, 0), REG_HRO},
   { GRDATA ( IDTMR, xqa.idtmr, XQ_RDX, 32, 0), REG_HRO},
   { GRDATA ( VECTOR, xqa_dib.vec, XQ_RDX, 32, 0), REG_HRO},
-  { GRDATA ( MUST_POLL, xqa.must_poll, XQ_RDX, 32, 0), REG_HRO},
+  { FLDATA ( MUST_POLL, xqa.must_poll, 0), REG_HRO},
   { GRDATA ( SANT_ENAB, xqa.sanity.enabled, XQ_RDX, 32, 0), REG_HRO},
   { GRDATA ( SANT_QSECS, xqa.sanity.quarter_secs, XQ_RDX, 32, 0), REG_HRO},
   { GRDATA ( SANT_TIMR, xqa.sanity.timer, XQ_RDX, 32, 0), REG_HRO},
@@ -476,7 +476,7 @@ REG xqb_reg[] = {
   { GRDATA ( RBINDX, xqb.rbindx, XQ_RDX, 32, 0), REG_HRO},
   { GRDATA ( IDTMR, xqb.idtmr, XQ_RDX, 32, 0), REG_HRO},
   { GRDATA ( VECTOR, xqb_dib.vec, XQ_RDX, 32, 0), REG_HRO},
-  { GRDATA ( MUST_POLL, xqb.must_poll, XQ_RDX, 32, 0), REG_HRO},
+  { FLDATA ( MUST_POLL, xqb.must_poll, 0), REG_HRO},
   { GRDATA ( SANT_ENAB, xqb.sanity.enabled, XQ_RDX, 32, 0), REG_HRO},
   { GRDATA ( SANT_QSECS, xqb.sanity.quarter_secs, XQ_RDX, 32, 0), REG_HRO},
   { GRDATA ( SANT_TIMR, xqb.sanity.timer, XQ_RDX, 32, 0), REG_HRO},
@@ -2563,7 +2563,7 @@ t_stat xq_reset(DEVICE* dptr)
     char uname[16];
 
     xq->var->initialized = TRUE;
-    sprintf (uname, "%s-SVC", dptr->name);
+    sprintf (uname, "%s", dptr->name);
     sim_set_uname (&dptr->units[0], uname);
     sprintf (uname, "%s-TMRSVC", dptr->name);
     sim_set_uname (&dptr->units[1], uname);
@@ -2903,7 +2903,12 @@ t_stat xq_attach(UNIT* uptr, CONST char* cptr)
       xq->var->etherface = NULL;
       return status;
     }
-    xq->var->must_poll = 0;
+    if (!sim_asynch_enabled) {
+        xq->var->poll = XQ_DEFAULT_SERVICE_INTERVAL;
+        xq->var->must_poll = TRUE;
+        }
+    else
+        xq->var->must_poll = FALSE;
   } else {
     xq->var->must_poll = (SCPE_OK != eth_clr_async(xq->var->etherface));
   }
@@ -2962,6 +2967,7 @@ t_stat xq_detach(UNIT* uptr)
     eth_close (xq->var->etherface);
     free(xq->var->etherface);
     xq->var->etherface = NULL;
+    xq->var->poll = XQ_SERVICE_INTERVAL;
     free(uptr->filename);
     uptr->filename = NULL;
     uptr->flags &= ~UNIT_ATT;
