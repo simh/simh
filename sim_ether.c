@@ -423,7 +423,7 @@ t_stat eth_mac_scan_ex (ETH_MAC* mac, const char* strmac, UNIT *uptr)
   ETH_MAC newmac;
   struct {
       uint32 bits;
-      char system_id[64];
+      char system_id[512];
       char cwd[PATH_MAX];
       char file[PATH_MAX];
       ETH_MAC base_mac;
@@ -2457,7 +2457,6 @@ if (gethostuuid (uuid, &wait))
 uuid_unparse_lower(uuid, buf);
 return 0;
 }
-
 #elif defined(_WIN32)
 static int _eth_get_system_id (char *buf, size_t buf_size)
 {
@@ -2490,27 +2489,39 @@ static int _eth_get_system_id (char *buf, size_t buf_size)
 static int _eth_get_system_id (char *buf, size_t buf_size)
 {
 FILE *f;
-t_bool popened = FALSE;
+static const char *uniq_id_files[] = {
+    "/sys/firmware/devicetree/base/serial-number",
+    "/etc/machine-id",
+    "/var/lib/dbus/machine-id",
+    "/proc/device-tree/serial-number",
+    "/sys/class/net/eth0/address",
+    "/sys/class/net/wlan0/address",
+    NULL,
+    };
+const char **file_name = uniq_id_files;
+size_t buf_used = 0;
+size_t read_size;
 
 memset (buf, 0, buf_size);
 if (buf_size < 37)
-    return -1;
-if ((f = fopen ("/etc/machine-id", "r")) == NULL) {
-  f = popen ("hostname", "r");
-  popened = TRUE;
+  return -1;
+while ((*file_name != NULL) && (buf_used < buf_size)) {
+  if ((f = fopen (*file_name, "r")) == NULL) {
+  ++file_name;
+  continue;
   }
-if (f) {
-  size_t read_size;
-
-  read_size = fread (buf, 1, buf_size - 1, f);
-  buf[read_size] = '\0';
-  if (popened)
-    pclose (f);
-  else
-    fclose (f);
+  read_size = fread (buf + buf_used, 1, buf_size - (buf_used + 1), f);
+  while ((strlen (buf + buf_used) > 0) && sim_isspace(buf[buf_used + strlen (buf + buf_used) - 1]))
+    buf[buf_used + strlen (buf + buf_used) - 1] = '\0';
+  fclose (f);
+  buf_used += strlen (buf + buf_used);
+  ++file_name;
   }
-while ((strlen (buf) > 0) && sim_isspace(buf[strlen (buf) - 1]))
-  buf[strlen (buf) - 1] = '\0';
+if ((buf_used < buf_size) && 
+    ((f = popen ("hostname", "r")) != NULL)) {
+  read_size = fread (buf + buf_used, 1, buf_size - buf_used, f);
+  pclose (f);
+  }
 return 0;
 }
 #endif
