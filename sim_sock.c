@@ -996,9 +996,14 @@ preferred = result;
 /*
     When we can create a dual stack socket, be sure to find the IPv6 addrinfo 
     to bind to.
+    That only works for the unspecified (wildcard) address: a socket bound
+    to a specific IPv6 address such as ::1 never accepts IPv4 connections.
+    So for a named host which resolves to both families (localhost) prefer
+    its IPv4 address, which IPv4-only clients need and dual stack clients
+    fall back to.
 */
 for (; preferred != NULL; preferred = preferred->ai_next) {
-    if (preferred->ai_family == AF_INET6)
+    if (preferred->ai_family == (host[0] ? AF_INET : AF_INET6))
         break;
     }
 if (preferred == NULL)
@@ -1166,7 +1171,7 @@ int sta = 0, err;
 int keepalive = 1;
 #if defined (macintosh) || defined (__linux) || defined (__linux__) || \
     defined (__APPLE__) || defined (__OpenBSD__) || \
-    defined(__NetBSD__) || defined(__FreeBSD__) || \
+    defined(__NetBSD__) || defined(__FreeBSD__) || defined(__DragonFly__) || \
     (defined(__hpux) && defined(_XOPEN_SOURCE_EXTENDED)) || \
     defined (__HAIKU__) || defined(__CYGWIN__)
 socklen_t size;
@@ -1228,7 +1233,7 @@ struct timeval zero;
 struct sockaddr_storage peername;
 #if defined (macintosh) || defined (__linux) || defined (__linux__) || \
     defined (__APPLE__) || defined (__OpenBSD__) || \
-    defined(__NetBSD__) || defined(__FreeBSD__) || \
+    defined(__NetBSD__) || defined(__FreeBSD__) || defined(__DragonFly__) || \
     (defined(__hpux) && defined(_XOPEN_SOURCE_EXTENDED)) || \
     defined (__HAIKU__) || defined(__CYGWIN__)
 socklen_t peernamesize = (socklen_t)sizeof(peername);
@@ -1264,7 +1269,7 @@ static int _sim_getaddrname (struct sockaddr *addr, size_t addrsize, char *hostn
 {
 #if defined (macintosh) || defined (__linux) || defined (__linux__) || \
     defined (__APPLE__) || defined (__OpenBSD__) || \
-    defined(__NetBSD__) || defined(__FreeBSD__) || \
+    defined(__NetBSD__) || defined(__FreeBSD__) || defined(__DragonFly__) || \
     (defined(__hpux) && defined(_XOPEN_SOURCE_EXTENDED)) || \
     defined (__HAIKU__) || defined(__CYGWIN__)
 socklen_t size = (socklen_t)addrsize;
@@ -1293,7 +1298,7 @@ int sim_getnames_sock (SOCKET sock, char **socknamebuf, char **peernamebuf)
 struct sockaddr_storage sockname, peername;
 #if defined (macintosh) || defined (__linux) || defined (__linux__) || \
     defined (__APPLE__) || defined (__OpenBSD__) || \
-    defined(__NetBSD__) || defined(__FreeBSD__) || \
+    defined(__NetBSD__) || defined(__FreeBSD__) || defined(__DragonFly__) || \
     (defined(__hpux) && defined(_XOPEN_SOURCE_EXTENDED)) || \
     defined (__HAIKU__) || defined(__CYGWIN__)
 socklen_t socknamesize = (socklen_t)sizeof(sockname);

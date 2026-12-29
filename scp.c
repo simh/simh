@@ -355,23 +355,24 @@ DEVICE sim_scp_dev = {
     scp_debug, NULL, NULL, NULL, NULL, NULL,
     sim_scp_description};
 
-static volatile t_uint64 sim_asynch_event_count = 0;
+volatile t_uint64 sim_asynch_event_count = 0;
+volatile t_uint64 sim_asynch_wake_count = 0;
+volatile t_uint64 sim_asynch_wakeup_count = 0;
 static t_uint64 sim_processed_event_count = 0;
 /* Asynch I/O support */
 #if defined (SIM_ASYNCH_IO)
 /* sim_async_lock is initialized in AIO_INIT as a recursive lock */
 pthread_mutex_t sim_asynch_lock;
-pthread_cond_t sim_asynch_wake = PTHREAD_COND_INITIALIZER;
+/* sim_async_wake is initialized in AIO_INIT with an assigned clock */
+pthread_cond_t sim_asynch_wake;
 
-pthread_mutex_t sim_timer_lock     = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t sim_timer_wake      = PTHREAD_COND_INITIALIZER;
 pthread_t sim_asynch_main_threadid;
 UNIT * volatile sim_asynch_queue;
 t_bool sim_asynch_enabled = TRUE;
-//volatile int32 sim_asynch_check;
-int32 sim_asynch_check;
-int32 sim_asynch_latency = 4000;      /* 4 usec interrupt latency */
-int32 sim_asynch_inst_latency = 20;   /* assume 5 mip simulator */
+volatile int32 sim_asynch_check;
+t_bool sim_asynch_latency_nanos = FALSE;/* False->Instructions, True->Nano Seconds */
+int32 sim_asynch_latency = 20;        /* assume 5 mip simulator */
+int32 sim_asynch_inst_latency = 20;
 
 int sim_aio_update_queue (void)
 {
@@ -418,7 +419,7 @@ if (sim_asynch_enabled == FALSE) {
     snprintf (buf, sizeof (buf), "sim_aio_activate() called with ASYNCH Disabled for %s\n", sim_uname(uptr));
     SIM_SCP_ABORT (buf);
     }
-++sim_asynch_event_count;
+AIO_RECORD_EVENT(uptr);
 sim_debug (SIM_DBG_AIO_QUEUE, &sim_scp_dev, "Lock Free Queueing Asynch event for %s after %d %s\n", sim_uname(uptr), event_time, sim_vm_interval_units);
 if (uptr->a_next) {
     uptr->a_activate_call = sim_activate_abs;
@@ -437,6 +438,7 @@ AIO_IUNLOCK;
 sim_asynch_check = 0;                             /* try to force check */
 if (sim_idle_wait) {
     sim_debug (TIMER_DBG_IDLE, &sim_timer_dev, "wakeup from idle due to async event on %s after %d %s\n", sim_uname(uptr), event_time, sim_vm_interval_units);
+    AIO_RECORD_WAKE;
     pthread_cond_signal (&sim_asynch_wake);
     }
 }
@@ -451,7 +453,10 @@ if (0 > --sim_asynch_check) {
 
 void sim_aio_set_interrupt_latency (int32 instpersec)
 {
-sim_asynch_inst_latency = (int32)((((double)(instpersec))*sim_asynch_latency)/1000000000);
+if (sim_asynch_latency_nanos)
+    sim_asynch_inst_latency = (int32)((((double)(instpersec))*sim_asynch_latency)/1000000000);
+else
+    sim_asynch_inst_latency = sim_asynch_latency;
 if (sim_asynch_inst_latency == 0)
     sim_asynch_inst_latency = 1;
 }
@@ -595,6 +600,7 @@ t_stat set_asynch (int32 flag, CONST char *cptr);
 t_stat sim_show_asynch (FILE *st, DEVICE *dptr, UNIT *uptr, int32 flag, CONST char *cptr);
 t_stat do_cmd_label (int32 flag, CONST char *cptr, CONST char *label);
 void int_handler (int signal);
+static void sim_set_cmd_signals (void);
 t_stat set_prompt (int32 flag, CONST char *cptr);
 t_stat set_runlimit (int32 flag, CONST char *cptr);
 t_stat sim_set_asynch (int32 flag, CONST char *cptr);
@@ -878,9 +884,7 @@ const struct scp_error {
 
 const size_t size_map[] = { sizeof (int8),
     sizeof (int8), sizeof (int16), sizeof (int32), sizeof (int32)
-#if defined (USE_INT64)
     , sizeof (t_int64), sizeof (t_int64), sizeof (t_int64), sizeof (t_int64)
-#endif
 };
 
 const t_value width_mask[] = { 0,
@@ -1513,10 +1517,6 @@ static const char simh_help1[] =
       " exclusive.\n"
 #define HLP_SET_CLOCK "*Commands SET Clock"
       "3Clock\n"
-#if defined (SIM_ASYNCH_CLOCKS)
-      "+SET CLOCK asynch            enable asynchronous clocks\n"
-      "+SET CLOCK noasynch          disable asynchronous clocks\n"
-#endif
       "+SET CLOCK nocatchup         disable catchup clock ticks\n"
       "+SET CLOCK catchup           enable catchup clock ticks\n"
       "+SET CLOCK calib{=n%%}        specify idle calibration skip %%\n"
@@ -1561,6 +1561,9 @@ static const char simh_help1[] =
       "3Asynch\n"
       "+SET ASYNCH                  enable asynchronous I/O\n"
       "+SET NOASYNCH                disable asynchronous I/O\n"
+      "4Maximum Latency specification\n"
+      "+SET ASYNCH MAX_INSTR=n      Instruction based maximum delay\n"
+      "+SET ASYNCH MAX_TIME=x       Nano Second based maximum delay\n"
 #define HLP_SET_ENVIRON "*Commands SET Environment"
       "3Environment\n"
       "4Explicitily Changing a Variable\n"
@@ -2162,7 +2165,12 @@ static const char simh_help2[] =
       " to a simulator process, instruction execution will stop and control\n"
       " will return to either the invoking do command procedure with a SIGTERM\n"
       " status (and thus take SIGTERM ON condition) or if execution was\n"
-      " explicitly started from a sim> prompt, the program will exit\n"
+      " explicitly started from a sim> prompt, the program will exit.\n\n"
+      " A SIGTERM or SIGHUP delivered while no instructions are executing (at\n"
+      " the sim> prompt, or between the commands of a do command procedure)\n"
+      " ends the simulator as the QUIT command does, writing and closing\n"
+      " attached files, unless a do command procedure takes its SIGTERM ON\n"
+      " condition.\n"
 
 #define HLP_PROCEED     "*Commands Executing_Command_Files PROCEED"
 #define HLP_IGNORE      "*Commands Executing_Command_Files PROCEED"
@@ -3018,6 +3026,7 @@ int32 i, sw;
 t_bool lookswitch;
 t_bool register_check = FALSE;
 t_bool device_unit_tests = FALSE;
+t_bool single_command = FALSE;
 t_stat stat = SCPE_OK;
 CTAB *docmdp = NULL;
 
@@ -3093,6 +3102,8 @@ for (i = 1; i < argc; i++) {                            /* loop thru args */
         lookswitch = FALSE;                             /* no more switches */
         }
     }                                                   /* end for */
+single_command = sim_switches & SWMASK ('C');           /* remember if we're doing a single command */
+sim_switches &= ~SWMASK ('C');
 if (*argv[0]) {                                         /* sim name arg? */
     char *np;                                           /* "path.ini" */
 
@@ -3283,6 +3294,7 @@ if (device_unit_tests) {
         }
     }
 signal (SIGINT, int_handler);
+sim_set_cmd_signals ();                                 /* SIGTERM/SIGHUP at command level */
 if (!sim_quiet) {
     printf ("\n");
     show_version (stdout, NULL, NULL, 0, NULL);
@@ -3341,8 +3353,7 @@ if (docmdp) {
         stat = docmdp->action (-1, "/Library/Preferences/simh.ini");/* simh.ini proc cmd file */
     if (SCPE_BARE_STATUS(stat) == SCPE_OPENERR)
         stat = docmdp->action (-1, "/etc/simh.ini");        /* simh.ini proc cmd file */
-    if ((sim_switches & SWMASK ('C')) && (*cbuf)) {         /* single command from command line */
-        sim_switches &= ~SWMASK ('C');
+    if (single_command && (*cbuf)) {                        /* single command from command line */
         sim_brk_act[sim_do_depth] = (char *)calloc (strlen (cbuf) + 10, sizeof (*cbuf));
         strcpy (sim_brk_act[sim_do_depth], cbuf);
         strcat (sim_brk_act[sim_do_depth], ";EXIT -Q");
@@ -3486,6 +3497,10 @@ while (stat != SCPE_EXIT) {                             /* in case exit */
         else
             sim_brk_setact (sim_on_actions[sim_do_depth][0]);
         }
+    if ((stat == SCPE_SIGTERM) && (!do_called) &&       /* SIGTERM stopped execution started here */
+        !(sim_on_check[sim_do_depth] &&                 /* and no ON action taken? */
+          (sim_on_actions[sim_do_depth][SCPE_SIGTERM] || sim_on_actions[sim_do_depth][0])))
+        stop_cpu = TRUE;                                /* exit at the top of the loop */
     if (sim_vm_post != NULL)
         (*sim_vm_post) (TRUE);
     }                                                   /* end while */
@@ -4588,13 +4603,23 @@ if (strcasecmp (do_arg[0], "<stdin>") == 0) {
     }
 
 do {
-    if (stop_cpu) {                                     /* SIGINT? */
-        if (sim_on_actions[sim_do_depth][ON_SIGINT_ACTION]) {
-            stop_cpu = FALSE;
-            sim_brk_setact (sim_on_actions[sim_do_depth][ON_SIGINT_ACTION]);/* Use specified action */
+    if (stop_cpu) {                                     /* SIGINT or SIGTERM? */
+        if (sigterm_received) {                         /* SIGTERM/SIGHUP between commands? */
+            if (sim_on_check[sim_do_depth] &&           /* SIGTERM ON condition? */
+                sim_on_actions[sim_do_depth][SCPE_SIGTERM]) {
+                stop_cpu = FALSE;
+                sim_brk_setact (sim_on_actions[sim_do_depth][SCPE_SIGTERM]);/* Use specified action */
+                }
+            else
+                break;                                  /* Exit this command procedure */
             }
         else
-            break;                                      /* Exit this command procedure */
+            if (sim_on_actions[sim_do_depth][ON_SIGINT_ACTION]) {
+                stop_cpu = FALSE;
+                sim_brk_setact (sim_on_actions[sim_do_depth][ON_SIGINT_ACTION]);/* Use specified action */
+                }
+            else
+                break;                                  /* Exit this command procedure */
         }
     sim_do_ocptr[sim_do_depth] = cptr = sim_brk_getact (cbuf, sizeof(cbuf)); /* get bkpt action */
     if (!sim_do_ocptr[sim_do_depth]) {                  /* no pending action? */
@@ -5176,6 +5201,10 @@ if (!ap) {                              /* no environment variable found? */
         }
     else if (!strcmp ("SIM_ASYNC_EVENTS", gbuf)) {
         sprintf (rbuf, "%s", sim_fmt_numeric ((double)sim_asynch_event_count));
+        ap = rbuf;
+        }
+    else if (!strcmp ("SIM_ASYNC_IDLE_WAKEUPS", gbuf)) {
+        sprintf (rbuf, "%s", sim_fmt_numeric ((double)sim_asynch_wakeup_count));
         ap = rbuf;
         }
     else if (!strcmp ("SIM_PROCESSED_EVENTS", gbuf)) {
@@ -6077,7 +6106,8 @@ while (*cptr) {
         sim_os_ms_sleep ((unsigned)wait);
         }
     }
-stop_cpu = FALSE;                   /* Clear in case sleep was interrupted */
+if (!sigterm_received)              /* SIGTERM stays for the command loop */
+    stop_cpu = FALSE;               /* Clear in case sleep was interrupted */
 return SCPE_OK;
 }
 
@@ -6299,39 +6329,63 @@ return SCPE_OK;
 
 t_stat sim_set_asynch (int32 flag, CONST char *cptr)
 {
-if (cptr && (*cptr != 0))                               /* now eol? */
-    return SCPE_2MARG;
 #ifdef SIM_ASYNCH_IO
-if (flag == sim_asynch_enabled)                         /* already set correctly? */
-    return SCPE_OK;
-if (1) {
-    uint32 i;
-    DEVICE *dptr;
+char gbuf[CBUFSIZE];
+int32 latency = sim_asynch_latency;
+t_bool latency_nanos = sim_asynch_latency_nanos;
+t_stat r;
 
-    for (i = 1; (dptr = sim_devices[i]) != NULL; i++) { /* flush attached files */
-        if ((DEV_TYPE(dptr) == DEV_ETHER) &&
-            (dptr->units->flags & UNIT_ATT))
-            return sim_messagef (SCPE_ALATT, "Can't change asynch mode with %s device attached\n", dptr->name);
-        }
-    }
-sim_asynch_enabled = flag;
-sim_timer_change_asynch ();
-if (1) {
-    uint32 i, j;
-    DEVICE *dptr;
-    UNIT *uptr;
-
-    /* Call unit flush routines to report asynch status change to device layer */
-    for (i = 1; (dptr = sim_devices[i]) != NULL; i++) { /* flush attached files */
-        for (j = 0; j < dptr->numunits; j++) {          /* if not buffered in mem */
-            uptr = dptr->units + j;
-            if ((uptr->flags & UNIT_ATT) &&             /* attached, */
-                (uptr->io_flush))                       /* unit specific flush routine */
-                uptr->io_flush (uptr);
+if (cptr && (*cptr != 0) && (flag == 0))                /* now eol? */
+    return SCPE_2MARG;
+if (flag == 1) {
+    cptr = get_glyph (cptr, gbuf, '=');                     /* get glob/dev/unit */
+    if ((flag == 1) && (gbuf[0] != '\0') &&
+        (MATCH_CMD (gbuf, "MAX_TIME") != 0) && 
+        (MATCH_CMD (gbuf, "MAX_INSTRUCTIONS") != 0))
+        return sim_messagef (SCPE_ARG, "Invalid Asynch parameter: %s\n", gbuf);
+    else
+        {
+        if (gbuf[0]) {
+            if (MATCH_CMD (gbuf, "MAX_INSTRUCTIONS") == 0)
+                latency_nanos =  FALSE;
+            else
+                latency_nanos =  TRUE;
+            cptr = get_glyph (cptr, gbuf, '=');                 /* get glob/dev/unit */
+            latency = (int32) get_uint (gbuf, 0, 1000000, &r);
+            if ((r != SCPE_OK) || (latency == 0))                   /* error? */
+                return sim_messagef (SCPE_ARG, "Invalid Asynch Latency Setting: %s=%s\n", 
+                                               latency_nanos ? "MAX_TIME" : "MAX_INSTRUCTIONS", gbuf);
             }
         }
     }
-return sim_messagef (SCPE_OK, "Asynchronous I/O %sabled\n", sim_asynch_enabled ? "en" : "dis");
+if (1) {
+    int32 i;
+    DEVICE *dptr;
+
+    for (i = 1; (dptr = sim_devices[i]) != NULL; i++) { /* find attached files */
+        uint32 j;
+
+        if ((DEV_TYPE(dptr) == DEV_ETHER) || (DEV_TYPE(dptr) == DEV_DISK)) {
+            for (j = 0; j < dptr->numunits; j++)
+                if ((dptr->units[j].flags & UNIT_ATTABLE) &&
+                    (dptr->units[j].flags & UNIT_ATT))
+                    return sim_messagef (SCPE_ALATT, "Can't change asynch mode with %s attached\n", sim_uname (&dptr->units[j]));
+            }
+        }
+    }
+if ((flag == sim_asynch_enabled)                && /* already enabled/disabled? */
+    (latency_nanos == sim_asynch_latency_nanos) && 
+    (latency == sim_asynch_latency))
+    return SCPE_OK;
+sim_asynch_enabled = flag;
+sim_asynch_latency_nanos = latency_nanos;
+sim_asynch_latency = latency;
+AIO_SET_INTERRUPT_LATENCY((int32)sim_timer_inst_per_sec());
+if (sim_asynch_enabled)
+    return sim_messagef (SCPE_OK, "Asynchronous I/O enabled, %s=%d%s\n", 
+                                  sim_asynch_latency_nanos ? "MAX_TIME" : "MAX_INSTRUCTIONS", sim_asynch_latency, sim_asynch_latency_nanos ? "ns" : "");
+else
+    return sim_messagef (SCPE_OK, "Asynchronous I/O disabled\n");
 #else
 return sim_messagef (SCPE_NOFNC, "Asynchronous I/O is not available in this simulator\n");
 #endif
@@ -6344,10 +6398,14 @@ t_stat sim_show_asynch (FILE *st, DEVICE *dptr, UNIT *uptr, int32 flag, CONST ch
 if (cptr && (*cptr != 0))
     return SCPE_2MARG;
 #ifdef SIM_ASYNCH_IO
-fprintf (st, "Asynchronous I/O is %sabled, %s\n", (sim_asynch_enabled) ? "en" : "dis", AIO_QUEUE_MODE);
-#if defined(SIM_ASYNCH_CLOCKS)
-fprintf (st, "Asynchronous Clock is %sabled\n", (sim_asynch_timer) ? "en" : "dis");
-#endif
+if (sim_asynch_enabled) {
+    fprintf (st, "Asynchronous I/O is enabled, %s\n", AIO_QUEUE_MODE);
+    if (sim_asynch_latency_nanos)
+        fprintf (st, "Asynchronous Interrupt Latency is %d ns (about %d %s)\n", sim_asynch_latency, sim_asynch_inst_latency, sim_vm_interval_units);
+    else
+        fprintf (st, "Maximum Asynchronous Interrupt Latency is %d %s\n", sim_asynch_latency, sim_vm_interval_units);    }
+else
+    fprintf (st, "Asynchronous I/O is disabled, %s\n", AIO_QUEUE_MODE);
 #else
 fprintf (st, "Asynchronous I/O is not available in this simulator\n");
 #endif
@@ -7275,9 +7333,8 @@ if (1) {
         fprintf (st, "\n        RAW disk and CD/DVD ROM support");
 #if defined (SIM_ASYNCH_IO)
     fprintf (st, "\n        Asynchronous I/O support (%s)", AIO_QUEUE_MODE);
-#endif
-#if defined (SIM_ASYNCH_CLOCKS)
-    fprintf (st, "\n        Asynchronous Clock support");
+    if (sim_asynch_enabled == FALSE)
+        fprintf (st, "\n        Asynchronous I/O is disabled");
 #endif
 #if defined (SIM_FRONTPANEL_VERSION)
     fprintf (st, "\n        FrontPanel API Version %d", SIM_FRONTPANEL_VERSION);
@@ -10451,10 +10508,7 @@ sim_is_running = FALSE;                                 /* flag idle */
 sim_stop_timer_services ();                             /* disable wall clock timing */
 sim_ttcmd ();                                           /* restore console */
 sim_brk_clrall (BRK_TYP_DYN_STEPOVER);                  /* cancel any step/over subroutine breakpoints */
-#ifdef SIGHUP
-signal (SIGHUP, sigterm_received ? SIG_IGN : SIG_DFL);  /* cancel WRU */
-#endif
-signal (SIGTERM, sigterm_received ? SIG_IGN : SIG_DFL); /* cancel WRU */
+sim_set_cmd_signals ();                                 /* cancel WRU */
 sim_flush_buffered_files (TRUE);
 sim_cancel (&sim_flush_unit);                           /* cancel flush timer */
 sim_cancel_step ();                                     /* cancel step timer */
@@ -10616,6 +10670,61 @@ if ((sig == SIGTERM)
    )
     sigterm_received = TRUE;
 sim_interval = 0;               /* Minimize when stop_cpu gets noticed */
+}
+
+/* Signal handler for SIGTERM and SIGHUP while no instructions are executing
+
+   Either signal ends the simulator through the same orderly exit as the
+   QUIT command (attached units detached, which writes back buffered files
+   such as NVR, and logs flushed): at the sim> prompt the command loop exits,
+   and a do command procedure takes its SIGTERM ON condition or is exited.
+   Once a SIGTERM has been received, further signals are ignored while a do
+   command procedure is active, so that its ON SIGTERM action can complete. */
+
+static void cmd_sigterm_handler (int sig)
+{
+if (sigterm_received && (sim_do_depth > 0))
+    return;
+sigterm_received = TRUE;
+stop_cpu = TRUE;
+}
+
+/* Establish cmd_sigterm_handler for SIGTERM and SIGHUP.  On POSIX hosts it
+   is installed without SA_RESTART, so that a signal interrupts a pending
+   read of a command line.  A signal that was ignored when the simulator
+   started (as SIGHUP is under nohup) stays ignored here. */
+
+static void sim_set_cmd_signals (void)
+{
+static int sigs[] = {
+#ifdef SIGHUP
+    SIGHUP,
+#endif
+    SIGTERM};
+static t_bool ignored[sizeof (sigs) / sizeof (sigs[0])];
+static t_bool initialized = FALSE;
+size_t i;
+
+for (i = 0; i < sizeof (sigs) / sizeof (sigs[0]); i++) {
+#if defined (_WIN32)
+    if (!initialized)
+        ignored[i] = (signal (sigs[i], SIG_IGN) == SIG_IGN);
+    signal (sigs[i], ignored[i] ? SIG_IGN : cmd_sigterm_handler);
+#else
+    struct sigaction act;
+
+    if (!initialized) {
+        sigaction (sigs[i], NULL, &act);
+        ignored[i] = (act.sa_handler == SIG_IGN);
+        }
+    memset (&act, 0, sizeof (act));
+    act.sa_handler = ignored[i] ? SIG_IGN : cmd_sigterm_handler;
+    sigemptyset (&act.sa_mask);
+    act.sa_flags = 0;                                   /* no SA_RESTART */
+    sigaction (sigs[i], &act, NULL);
+#endif
+    }
+initialized = TRUE;
 }
 
 /* Examine/deposit commands
@@ -11477,6 +11586,10 @@ if (prompt && (!initialized)) {
     }
 
 if (prompt) {                                           /* interactive? */
+    if (sim_log)                                        /* flush log before waiting */
+        fflush (sim_log);                               /* so it holds the output so far */
+    if (sim_deb && (sim_deb != sim_log) && (sim_deb != stdout))
+        fflush (sim_deb);                               /* likewise the debug file */
     if (p_readline) {
         char *tmpc = p_readline (prompt);               /* get cmd line */
         if (tmpc == NULL)                               /* bad result? */
@@ -13212,6 +13325,7 @@ do {
         (bare_reason != SCPE_REMOTE)  &&
         (bare_reason != SCPE_MTRLNT)  &&
         (bare_reason != SCPE_STOP)    &&
+        (bare_reason != SCPE_LOST)    &&
         (bare_reason != SCPE_STEP)    &&
         (bare_reason != SCPE_RUNTIME) &&
         (bare_reason != SCPE_EXIT)) {
@@ -17524,7 +17638,7 @@ for (i = 0; (dptr = devices[i]) != NULL; i++) {
                 Mprintf (f, "%s %s:%s unexpected register depth of 0\n", sim_name, dptr->name, rptr->name);
                 }
             }
-        if (rsz > sizeof (t_value)) {
+        if ((rsz > sizeof (t_value)) && (0 == (rptr->flags | REG_LARGE))) {
             Bad = TRUE;
             Mprintf (f, "%u bits at offset %u is wider than the maximum allowed width of %u bits\n", rptr->width, rptr->offset, (uint32)(8 * sizeof(t_value)));
             }

@@ -37,6 +37,10 @@
 # headers and libraries are available.  To force a build without video
 # support, invoke GNU make with NOVIDEO=1 on the command line.
 #
+# By default, when host system support exists, asynchronous I/O support
+# will enabled by default.  To force a build without asynchronous I/O
+# invoke GNU make with NOASYNC=1 on the command line.
+#
 # The default build will build compiler optimized binaries.
 # If debugging is desired, then GNU make can be invoked with
 # DEBUG=1 on the command line.
@@ -805,31 +809,34 @@ ifeq (${WIN32},)  #*nix Environments (&& cygwin)
     OS_LDFLAGS += -lrt
     $(info using librt: $(call find_lib,rt))
   endif
-  ifneq (,$(call find_include,pthread))
-    ifneq (,$(call find_lib,pthread))
-      PTHREAD_CCDEFS += -DSIM_ASYNCH_IO
-      PTHREAD_LDFLAGS += -lpthread
-      $(info using libpthread: $(call find_lib,pthread) $(call find_include,pthread))
-    else
-      LIBEXTSAVE := ${LIBEXT}
-      LIBEXT = a
+  ifeq (,$(NOASYNC))
+    ifneq (,$(call find_include,pthread))
+      PTHREAD_CCDEFS = $(if $(shell grep pthread_condattr_setclock $(call find_include,pthread)), -DHAS_PTHREAD_COND_SETCLOCK) $(if $(shell grep pthread_cond_timedwait_relative_np $(call find_include,pthread)), -DHAS_PTHREAD_TIMEDWAIT_RELATIVE)
       ifneq (,$(call find_lib,pthread))
         PTHREAD_CCDEFS += -DSIM_ASYNCH_IO
         PTHREAD_LDFLAGS += -lpthread
         $(info using libpthread: $(call find_lib,pthread) $(call find_include,pthread))
       else
-        ifneq (,$(findstring Haiku,$(OSTYPE)))
-          PTHREAD_CCDEFS += -DUSE_READER_THREAD -DSIM_ASYNCH_IO
-          $(info using libpthread: $(call find_include,pthread))
+        LIBEXTSAVE := ${LIBEXT}
+        LIBEXT = a
+        ifneq (,$(call find_lib,pthread))
+          PTHREAD_CCDEFS += -DSIM_ASYNCH_IO
+          PTHREAD_LDFLAGS += -lpthread
+          $(info using libpthread: $(call find_lib,pthread) $(call find_include,pthread))
         else
-          ifeq (Darwin,$(OSTYPE))
+          ifneq (,$(findstring Haiku,$(OSTYPE)))
             PTHREAD_CCDEFS += -DUSE_READER_THREAD -DSIM_ASYNCH_IO
-            PTHREAD_LDFLAGS += -lpthread
-            $(info using macOS libpthread: $(call find_include,pthread))
+            $(info using libpthread: $(call find_include,pthread))
+          else
+            ifeq (Darwin,$(OSTYPE))
+              PTHREAD_CCDEFS += -DUSE_READER_THREAD -DSIM_ASYNCH_IO
+              PTHREAD_LDFLAGS += -lpthread
+              $(info using macOS libpthread: $(call find_include,pthread))
+            endif
           endif
         endif
+        LIBEXT = $(LIBEXTSAVE)
       endif
-      LIBEXT = $(LIBEXTSAVE)
     endif
   endif
   # Find PCRE RegEx library.
@@ -1740,6 +1747,9 @@ ifeq (,$(MAKE_RESULT))
     endif
     ifneq (,$(VIDEO_FEATURES))
       $(info *** $(VIDEO_FEATURES).)
+    endif
+    ifneq (,$(NOASYNC))
+      $(info *** - Asynchronous I/O support is not provided.)
     endif
     ifneq (,$(TESTING_FEATURES))
       $(info *** $(TESTING_FEATURES).)

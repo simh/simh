@@ -46,12 +46,20 @@ extern "C" {
 #if ((defined (__linux) || defined (__linux__)) && (defined (__ANDROID_API__) && (__ANDROID_API__ < 24)))
 #define DONT_DO_LARGEFILE 1
 #endif
+/* These systems have native 64-bit off_t. In particular, musl does not
+   require the separate large-file interfaces provided by glibc. */
+#if defined (__APPLE__) || defined (__CYGWIN__) || defined (__HAIKU__) || \
+    defined (__FreeBSD__) || defined (__NetBSD__) || defined (__OpenBSD__) || \
+    defined (__DragonFly__) || defined (__MidnightBSD__) || \
+    (defined (__linux__) && defined (__LP64__) && !defined (__GLIBC__))
+#define SIM_NATIVE_FSEEKO 1
+#endif
+
 int32 sim_finit (void);
 #if (defined (__linux) || defined (__linux__) || defined (__hpux) || defined (_AIX) ||         \
      (defined (VMS) && (defined (__ALPHA) || defined (__ia64)) && (__DECC_VER >= 60590001)) || \
      ((defined(__sun) || defined(__sun__)) && defined(_LARGEFILE_SOURCE)) ||                   \
-     defined (_WIN32) || defined (__APPLE__) || defined (__CYGWIN__) ||                        \
-     defined (__FreeBSD__) || defined(__NetBSD__) || defined (__OpenBSD__)) && !defined (DONT_DO_LARGEFILE)
+     defined (_WIN32) || defined (_WIN32) || defined (SIM_NATIVE_FSEEKO)) && !defined (DONT_DO_LARGEFILE)
 typedef t_int64        t_offset;
 #else
 typedef int32        t_offset;

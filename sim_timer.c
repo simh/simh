@@ -102,8 +102,15 @@ uint32 sim_idle_ms_sleep (unsigned int msec);
 static uint32 _sim_os_msec (void);
 
 /* sim_idle_ms_sleep uses pthread_cond_timedwait() which needs a absolute */
-/* end time that determines the timeout.  CLOCK_REALTIME gives us that.   */
-static int idle_clock = CLOCK_REALTIME; 
+/* end time that determines the timeout.  CLOCK_REALTIME gives us that,   */
+/* but an adjustment of the host's time of day, will cause undesirable    */
+/* effects on the idle behavior.  A better choice, when the               */
+/* pthread_condattr_setclock API is available, is to use CLOCK_MONOTONIC  */
+/* and properly initialize the sim_async_wake condition variable.         */
+/* The clock used will be CLOCK_MONOTONIC when an extended                */
+/* pthread_timedwait_relative_np API is available, in any case the        */
+/* sim_idle_clock value is set in AIO_INIT.                               */
+clockid_t sim_idle_clock;
 
 /* MS_MIN_GRANULARITY exists here so that timing behavior for hosts systems  */
 /* with slow clock ticks can be assessed and tested without actually having  */
@@ -154,6 +161,9 @@ return real_sim_os_ms_sleep (msec);
 
 t_bool sim_idle_enab = FALSE;                       /* global flag */
 volatile t_bool sim_idle_wait = FALSE;              /* global flag */
+AWAKE *async_wake_activity = NULL;
+AWAKE *async_wakeup_activity = NULL;
+AEVENT *async_event_activity = NULL;
 
 uint32 sim_vm_initial_ips = SIM_INITIAL_IPS;
 
@@ -244,23 +254,12 @@ UNIT sim_timer_units[SIM_NTIMERS+1];/* Clock assist units                       
 
 
 static t_bool sim_catchup_ticks = TRUE;
-#if defined (SIM_ASYNCH_CLOCKS) && !defined (SIM_ASYNCH_IO)
-#undef SIM_ASYNCH_CLOCKS
-#endif
-t_bool sim_asynch_timer = FALSE;
-
-
-#if defined (SIM_ASYNCH_CLOCKS)
-UNIT * volatile sim_wallclock_queue = QUEUE_LIST_END;
-UNIT * volatile sim_wallclock_entry = NULL;
-#endif
 
 /* Forward Declarations */
 
 static double _timespec_to_double (struct timespec *time);
 static void _double_to_timespec (struct timespec *time, double dtime);
 
-t_stat sim_timer_set_async (int32 flag, CONST char *cptr);
 t_stat sim_timer_set_catchup (int32 flag, CONST char *cptr);
 t_stat sim_timer_set_calib (int32 flag, CONST char *cptr);
 t_stat sim_timer_set_stop (int32 flag, CONST char *cptr);
@@ -326,8 +325,20 @@ struct timespec end_time, timeout_time;
 double start_time, delta_ms;
 t_bool timedout = FALSE;
 
-clock_gettime(idle_clock, &timeout_time);
+if (sim_asynch_enabled == FALSE)
+  return sim_os_ms_sleep (msec);        /* No need to synchronize when asynch is disabled */
+clock_gettime(sim_idle_clock, &timeout_time);
 start_time = _timespec_to_double (&timeout_time);
+#if defined (HAS_PTHREAD_TIMEDWAIT_RELATIVE)
+timeout_time.tv_sec = (1000000*msec)/1000000000;
+timeout_time.tv_nsec = (1000000*msec)%1000000000;
+pthread_mutex_lock (&sim_asynch_lock);
+sim_idle_wait = TRUE;
+if (pthread_cond_timedwait_relative_np (&sim_asynch_wake, &sim_asynch_lock, &timeout_time))
+    timedout = TRUE;
+sim_idle_wait = FALSE;
+pthread_mutex_unlock (&sim_asynch_lock);
+#else /* !defined (HAS_PTHREAD_TIMEDWAIT_RELATIVE) */
 timeout_time.tv_nsec += 1000000*msec;
 if (timeout_time.tv_nsec >= 1000000000) {
   timeout_time.tv_sec += timeout_time.tv_nsec/1000000000;
@@ -339,11 +350,13 @@ if (pthread_cond_timedwait (&sim_asynch_wake, &sim_asynch_lock, &timeout_time))
     timedout = TRUE;
 sim_idle_wait = FALSE;
 pthread_mutex_unlock (&sim_asynch_lock);
+#endif /* !defined (HAS_PTHREAD_TIMEDWAIT_RELATIVE) */
 if (!timedout)
-    sim_asynch_check = 0;                 /* force check of asynch queue now */
-clock_gettime(idle_clock, &end_time);
+    sim_asynch_check = 0;               /* force check of asynch queue now */
+clock_gettime(sim_idle_clock, &end_time);
 if (!timedout) {
     AIO_UPDATE_QUEUE;
+    AIO_RECORD_WAKEUP(&end_time);
     }
 delta_ms = (_timespec_to_double (&end_time) - start_time) * 1000.0;
 /* a NTP or other system time adjustment might have taken place   */
@@ -782,30 +795,42 @@ static t_bool _sim_wallclock_cancel (UNIT *uptr);
 static t_bool _sim_wallclock_is_active (UNIT *uptr);
 t_stat sim_timer_show_idle_mode (FILE* st, UNIT* uptr, int32 val, CONST void *  desc);
 
+/* Event Recording Analysis */
 
-#if defined(SIM_ASYNCH_CLOCKS)
-static int sim_timespec_compare (struct timespec *a, struct timespec *b)
+static void _sim_event_analysis (FILE* st)
 {
-while (a->tv_nsec >= 1000000000) {
-    a->tv_nsec -= 1000000000;
-    ++a->tv_sec;
+#if defined (AIO_EVENT_RECORDING)
+int i, j, wakes = 0, wakeups = 0;
+double total_delta = 0.0, max_delta = 0.0;
+
+/* Count Asynchronous Idle Wake Events */
+for (i = 0; i < WAKE_RECORD_COUNT; i++) {
+    if (async_wake_activity[i].wake_count) {
+        ++wakes;
+        for (j = 0; j < WAKEUP_RECORD_COUNT; j++) {
+            double delta;
+            if (async_wakeup_activity[j].wakeup_count != 
+                async_wake_activity[i].wake_count)
+                continue;
+            ++wakeups;
+            delta = _timespec_to_double (&async_wakeup_activity[i].wake_time) -
+                    _timespec_to_double (&async_wake_activity[i].wake_time);
+            total_delta += delta;
+            if (delta > max_delta)
+                max_delta = delta;
+            }
+        }
     }
-while (b->tv_nsec >= 1000000000) {
-    b->tv_nsec -= 1000000000;
-    ++b->tv_sec;
+fprintf (st, "Asynch Events:        %s\n", sim_fmt_numeric ((double)sim_asynch_event_count));
+fprintf (st, "Asynch Wake Attempts: %s\n", sim_fmt_numeric ((double)sim_asynch_wake_count));
+fprintf (st, "Asynch Idle Wakeups:  %s\n", sim_fmt_numeric ((double)sim_asynch_wakeup_count));
+if (wakeups > 0) {
+    fprintf (st, "Total Wakeup Delay:   %f seconds\n", total_delta);
+    fprintf (st, "Average Wakeup Delay: %f seconds (%f milliseconds)\n", total_delta/wakeups, 1000.0 * (total_delta/wakeups));
+    fprintf (st, "Maximum Wakeup Delay: %f seconds (%f milliseconds)\n", max_delta, 1000.0 * max_delta);
     }
-if (a->tv_sec < b->tv_sec)
-    return -1;
-if (a->tv_sec > b->tv_sec)
-    return 1;
-if (a->tv_nsec < b->tv_nsec)
-    return -1;
-if (a->tv_nsec > b->tv_nsec)
-    return 1;
-else
-    return 0;
+#endif /* defined (AIO_EVENT_RECORDING) */
 }
-#endif /* defined(SIM_ASYNCH_CLOCKS) */
 
 /* OS independent clock calibration package */
 
@@ -1067,10 +1092,10 @@ if ((last_idle_pct == 0) && (delta_rtime != 0)) {
     if ((sim_idle_rate_ms != 0) && (delta_rtime > 1))
         sim_idle_cyc_sleep = (uint32)((new_gtime - rtc->gtime) / (delta_rtime / sim_idle_rate_ms));
     }
-if (sim_asynch_timer || (catchup_ticks_curr > 0)) {
-    /* An asynchronous clock or when catchup ticks have  */
-    /* occurred, we merely needs to divide the number of */
-    /* instructions actually executed by the clock rate. */
+if (catchup_ticks_curr > 0) {
+    /* When catchup ticks have occurred, we merely needs */
+    /* to divide the number of instructions actually executed */
+    /* by the clock rate. */
     new_currd = (int32)((new_gtime - rtc->gtime)/ticksper);
     /* avoid excessive swings in the calibrated result */
     if (new_currd > 10*rtc->currd)              /* don't swing big too fast */
@@ -1081,8 +1106,8 @@ if (sim_asynch_timer || (catchup_ticks_curr > 0)) {
         }
     rtc->based = rtc->currd = new_currd;
     rtc->gtime = new_gtime;                     /* save instruction time */
-    sim_debug (DBG_CAL, &sim_timer_dev, "sim_rtcn_calb(%s tmr=%d, tickper=%d) catchups=%u, idle=%d%% result: %d\n",
-                    sim_asynch_timer ? "asynch" : "catchup", tmr, ticksper, catchup_ticks_curr, last_idle_pct, rtc->currd);
+    sim_debug (DBG_CAL, &sim_timer_dev, "sim_rtcn_calb(catchup tmr=%d, tickper=%d) catchups=%u, idle=%d%% result: %d\n",
+                    tmr, ticksper, catchup_ticks_curr, last_idle_pct, rtc->currd);
     return rtc->currd;                          /* calibrated result */
     }
 rtc->gtime = new_gtime;                         /* save instruction time */
@@ -1200,6 +1225,11 @@ sim_debug (SIM_DBG_INIT, &sim_scp_dev, "sim_timer_init() Idle Rate Milliseconds:
                                                                   (sim_idle_rate_ms < sim_os_clock_resoluton_ms) ? "Should be >= Host Clock Resolution" : "");
 sim_debug (SIM_DBG_INIT, &sim_scp_dev, "sim_timer_init() Host Clock Resolution:         %u ms %s\n", sim_os_clock_resoluton_ms, 
                                                                   (sim_os_clock_resoluton_ms == 0) ? "Shouldn't be 0" : "");
+#if defined (AIO_EVENT_RECORDING)
+async_wake_activity = (AWAKE *)calloc (WAKE_RECORD_COUNT, sizeof (*async_wake_activity));
+async_wakeup_activity = (AWAKE *)calloc (WAKEUP_RECORD_COUNT, sizeof (*async_wakeup_activity));
+async_event_activity = (AEVENT *)calloc (EVENT_RECORD_COUNT, sizeof (*async_event_activity));
+#endif  /* defined (AIO_EVENT_RECORDING) */
 return ((sim_idle_rate_ms == 0) || (sim_os_clock_resoluton_ms == 0));
 }
 
@@ -1233,6 +1263,7 @@ if (sim_timer_calib_enabled)
 if (sim_idle_enab) {
     fprintf (st, "Idling:                         Enabled\n");
     fprintf (st, "Time before Idling starts:      %d seconds\n", sim_idle_stable);
+    fprintf (st, "Idle Wake OS Clock Source:      %s\n", (sim_idle_clock == CLOCK_REALTIME) ? "CLOCK_REALTIME" : "CLOCK_MONOTONIC");
     if (sim_idle_backward_jumps) {
         fprintf (st, "Backward Time Jumps while Idle: %u\n", sim_idle_backward_jumps);
         fprintf (st, "Total Backward Adjustments:     %s milliseconds\n", sim_fmt_numeric (-sim_idle_backward_total));
@@ -1259,9 +1290,6 @@ if (sim_timer_calib_enabled) {
         fprintf (st, "Calibration:                    Always\n");
     else
         fprintf (st, "Calibration:                    Skipped when Idle exceeds %d%%\n", sim_idle_calib_pct);
-#if defined(SIM_ASYNCH_CLOCKS)
-    fprintf (st, "Asynchronous Clocks:            %s\n", sim_asynch_timer ? "Active" : "Available");
-#endif
     }
 else {
     char datebuf[20];
@@ -1333,7 +1361,7 @@ for (tmr=clocks=0; tmr<=SIM_NTIMERS; ++tmr) {
                                                     (tmr == SIM_NTIMERS) ? ")" : "");
         }
 
-    fprintf (st, "%s%s%sTimer %d:\n", calibration_type, sim_asynch_timer ? "Asynchronous " : "", rtc->hz ? "Calibrated " : "Uncalibrated ", tmr);
+    fprintf (st, "%s%sTimer %d:\n", calibration_type, rtc->hz ? "Calibrated " : "Uncalibrated ", tmr);
     if (rtc->hz) {
         fprintf (st, "  Running at:                %d Hz\n", rtc->hz);
         fprintf (st, "  Tick Size:                 %s\n", sim_fmt_secs (rtc->clock_tick_size));
@@ -1357,7 +1385,7 @@ for (tmr=clocks=0; tmr<=SIM_NTIMERS; ++tmr) {
         else
             fprintf (st, "  Cycles Since Init:         %s\n", sim_fmt_numeric (rtc->gtime));
         }
-    if ((!sim_asynch_timer) && (sim_throt_type == SIM_THROT_NONE)) {
+    if (sim_throt_type == SIM_THROT_NONE) {
         fprintf (st, "  Host Real Time:            %s msecs\n",   sim_fmt_numeric ((double)rtc->rtime));
         fprintf (st, "  Simulated Virtual Time:    %s msecs\n",   sim_fmt_numeric ((double)rtc->vtime));
         fprintf (st, "  Next Calibration Interval: %s msecs\n",   sim_fmt_numeric ((double)rtc->nxintv));
@@ -1420,6 +1448,7 @@ for (tmr=clocks=0; tmr<=SIM_NTIMERS; ++tmr) {
     }
 if (clocks == 0)
     fprintf (st, "%s clock device is not specified, co-scheduling is unavailable\n", sim_name);
+_sim_event_analysis (st);
 return SCPE_OK;
 }
 
@@ -1427,33 +1456,6 @@ t_stat sim_show_clock_queues (FILE *st, DEVICE *dptr, UNIT *uptr, int32 flag, CO
 {
 int tmr;
 
-#if defined (SIM_ASYNCH_CLOCKS)
-pthread_mutex_lock (&sim_timer_lock);
-if (sim_asynch_timer) {
-    const char *tim;
-    struct timespec due;
-    time_t time_t_due;
-
-    if (sim_wallclock_queue == QUEUE_LIST_END)
-        fprintf (st, "%s wall clock event queue empty\n", sim_name);
-    else {
-        fprintf (st, "%s wall clock event queue status\n", sim_name);
-        for (uptr = sim_wallclock_queue; uptr != QUEUE_LIST_END; uptr = uptr->a_next) {
-            if ((dptr = find_dev_from_unit (uptr)) != NULL) {
-                fprintf (st, "  %s", sim_dname (dptr));
-                if (dptr->numunits > 1)
-                    fprintf (st, " unit %d", (int32) (uptr - dptr->units));
-                }
-            else
-                fprintf (st, "  Unknown");
-            tim = sim_fmt_secs(uptr->a_usec_delay/1000000.0);
-            _double_to_timespec (&due, uptr->a_due_time);
-            time_t_due = (time_t)due.tv_sec;
-            fprintf (st, " after %s due at %8.8s.%06d\n", tim, 11+ctime(&time_t_due), (int)(due.tv_nsec/1000));
-            }
-        }
-    }
-#endif /* SIM_ASYNCH_CLOCKS */
 for (tmr=0; tmr<=SIM_NTIMERS; ++tmr) {
     RTC *rtc = &rtcs[tmr];
 
@@ -1484,9 +1486,6 @@ for (tmr=0; tmr<=SIM_NTIMERS; ++tmr) {
             }
         }
     }
-#if defined (SIM_ASYNCH_IO)
-pthread_mutex_unlock (&sim_timer_lock);
-#endif /* SIM_ASYNCH_IO */
 return SCPE_OK;
 }
 
@@ -1534,7 +1533,6 @@ REG sim_timer_reg[] = {
     { FLDATAD (TIMER_CALIB_ENABLED, sim_timer_calib_enabled, 0, "Timer Calibration Enabled"), },
     { FLDATAD (THROT_WAS_ACTIVE, sim_throttle_has_been_active, 0, "Throttle has been Active"), },
     { FLDATAD (CATCHUP_TICKS,    sim_catchup_ticks,       0, "Catchup Ticks Enabled"), REG_RO},
-    { FLDATAD (ASYNC_TIMER,      sim_asynch_timer,        0, "Asynchronous Clocks Enabled"), REG_RO},
     { NULL }
     };
 
@@ -1644,7 +1642,6 @@ else {
     else
         return sim_messagef (SCPE_ARG, "Invalid NOCALIBRATE rate specification: %s\n", cptr);
     }
-sim_timer_set_async (0, NULL);
 if (sim_timer_uncalib_base_time.tv_sec == 0)
     sim_rtcn_get_time (&sim_timer_uncalib_base_time, 0);
 sim_timer_calib_enabled = FALSE;
@@ -1727,30 +1724,7 @@ sim_activate_abs (&sim_stop_unit, (int32)(sim_timer_stop_time - sim_gtime()));
 return SCPE_OK;
 }
 
-/* Set/Clear asynch */
-
-t_stat sim_timer_set_async (int32 flag, CONST char *cptr)
-{
-if (flag) {
-    if (sim_asynch_enabled && (!sim_asynch_timer)) {
-        sim_asynch_timer = TRUE;
-        sim_timer_change_asynch ();
-        }
-    }
-else {
-    if (sim_asynch_timer) {
-        sim_asynch_timer = FALSE;
-        sim_timer_change_asynch ();
-        }
-    }
-return SCPE_OK;
-}
-
 static CTAB set_timer_tab[] = {
-#if defined (SIM_ASYNCH_CLOCKS)
-    { "ASYNCH",     &sim_timer_set_async, 1 },
-    { "NOASYNCH",   &sim_timer_set_async, 0 },
-#endif
     { "CATCHUP",    &sim_timer_set_catchup,      1 },
     { "NOCATCHUP",  &sim_timer_set_catchup,      0 },
     { "CALIBRATE",  &sim_timer_set_calib,        1 },
@@ -1885,8 +1859,7 @@ if (_rtcn_tick_catchup_check (rtc, -1)) {               /* Check for slow clock 
     return FALSE;
     }
 if ((!sim_idle_enab)                             ||     /* idling disabled */
-    ((sim_clock_queue == QUEUE_LIST_END) &&             /* or clock queue empty? */
-     (!sim_asynch_timer))||                             /*     and not asynch? */
+    (sim_clock_queue == QUEUE_LIST_END)          ||     /* or clock queue empty? */
     ((sim_clock_queue != QUEUE_LIST_END) &&             /* or clock queue not empty */
      ((sim_clock_queue->flags & UNIT_IDLE) == 0))||     /*   and event not idle-able? */
     (rtc->elapsed < sim_idle_stable)) {             /* or calibrated timer not stable? */
@@ -2705,112 +2678,6 @@ sim_rtcn_get_time (&now, 0);
 return _timespec_to_double (&now);
 }
 
-#if defined(SIM_ASYNCH_CLOCKS)
-
-pthread_t           sim_timer_thread;           /* Wall Clock Timing Thread Id */
-pthread_cond_t      sim_timer_startup_cond;
-t_bool              sim_timer_thread_running = FALSE;
-
-static void *
-_timer_thread(void *arg)
-{
-int sched_policy;
-struct sched_param sched_priority;
-
-/* Boost Priority for this I/O thread vs the CPU instruction execution
-   thread which, in general, won't be readily yielding the processor when
-   this thread needs to run */
-pthread_getschedparam (pthread_self(), &sched_policy, &sched_priority);
-++sched_priority.sched_priority;
-pthread_setschedparam (pthread_self(), sched_policy, &sched_priority);
-
-sim_debug (DBG_TIM, &sim_timer_dev, "_timer_thread() - starting\n");
-
-pthread_mutex_lock (&sim_timer_lock);
-sim_timer_thread_running = TRUE;
-pthread_cond_signal (&sim_timer_startup_cond);   /* Signal we're ready to go */
-while (sim_asynch_timer && sim_is_running) {
-    struct timespec start_time, stop_time;
-    struct timespec due_time;
-    double wait_usec;
-    int32 inst_delay;
-    double inst_per_sec;
-    UNIT *uptr, *cptr, *prvptr;
-
-    if (sim_wallclock_entry) {                          /* something to insert in queue? */
-
-        sim_debug (DBG_TIM, &sim_timer_dev, "_timer_thread() - timing %s for %s\n",
-                   sim_uname(sim_wallclock_entry), sim_fmt_secs (sim_wallclock_entry->a_usec_delay/1000000.0));
-
-        uptr = sim_wallclock_entry;
-        sim_wallclock_entry = NULL;
-
-        prvptr = NULL;
-        for (cptr = sim_wallclock_queue; cptr != QUEUE_LIST_END; cptr = cptr->a_next) {
-            if (uptr->a_due_time < cptr->a_due_time)
-                break;
-            prvptr = cptr;
-            }
-        if (prvptr == NULL) {                           /* insert at head */
-            cptr = uptr->a_next = sim_wallclock_queue;
-            sim_wallclock_queue = uptr;
-            }
-        else {
-            cptr = uptr->a_next = prvptr->a_next;       /* insert at prvptr */
-            prvptr->a_next = uptr;
-            }
-        }
-
-    /* determine wait time */
-    if (sim_wallclock_queue != QUEUE_LIST_END) {
-        /* due time adjusted by 1/2 a minimal sleep interval */
-        /* the goal being to let the last fractional part of the due time */
-        /* be done by counting instructions */
-        _double_to_timespec (&due_time, sim_wallclock_queue->a_due_time-(((double)sim_idle_rate_ms)*0.0005));
-        }
-    else {
-        due_time.tv_sec = 0x7FFFFFFF;                   /* Sometime when 32 bit time_t wraps */
-        due_time.tv_nsec = 0;
-        }
-    clock_gettime(CLOCK_REALTIME, &start_time);
-    wait_usec = floor(1000000.0*(_timespec_to_double (&due_time) - _timespec_to_double (&start_time)));
-    if (sim_wallclock_queue == QUEUE_LIST_END)
-        sim_debug (DBG_TIM, &sim_timer_dev, "_timer_thread() - waiting forever\n");
-    else
-        sim_debug (DBG_TIM, &sim_timer_dev, "_timer_thread() - waiting for %.0f usecs until %.6f for %s\n", wait_usec, sim_wallclock_queue->a_due_time, sim_uname(sim_wallclock_queue));
-    if ((wait_usec <= 0.0) ||
-        (0 != pthread_cond_timedwait (&sim_timer_wake, &sim_timer_lock, &due_time))) {
-
-        if (sim_wallclock_queue == QUEUE_LIST_END)      /* queue empty? */
-            continue;                                   /* wait again */
-        inst_per_sec = sim_timer_inst_per_sec ();
-
-        uptr = sim_wallclock_queue;
-        sim_wallclock_queue = uptr->a_next;
-        uptr->a_next = NULL;                            /* hygiene */
-
-        clock_gettime(CLOCK_REALTIME, &stop_time);
-        if (1 != sim_timespec_compare (&due_time, &stop_time))
-            inst_delay = 0;
-        else
-            inst_delay = (int32)(inst_per_sec*(_timespec_to_double(&due_time)-_timespec_to_double(&stop_time)));
-        sim_debug (DBG_TIM, &sim_timer_dev, "_timer_thread() - slept %.0fms - activating(%s,%d)\n",
-                   1000.0*(_timespec_to_double (&stop_time)-_timespec_to_double (&start_time)), sim_uname(uptr), inst_delay);
-        sim_activate (uptr, inst_delay);
-        }
-    else {/* Something wants to adjust the queue since the wait condition was signaled */
-        }
-    }
-sim_timer_thread_running = FALSE;
-pthread_mutex_unlock (&sim_timer_lock);
-
-sim_debug (DBG_TIM, &sim_timer_dev, "_timer_thread() - exiting\n");
-
-return NULL;
-}
-
-#endif /* defined(SIM_ASYNCH_CLOCKS) */
-
 /*
    In the event that there are no active calibrated clock devices,
    no instruction rate calibration will be performed.  This is more
@@ -3005,22 +2872,6 @@ else {
 if (sim_timer_stop_time > sim_gtime())
     sim_activate_abs (&sim_stop_unit, (int32)(sim_timer_stop_time - sim_gtime()));
 sim_idle_end_time = sim_gtime();
-#if defined(SIM_ASYNCH_CLOCKS)
-pthread_mutex_lock (&sim_timer_lock);
-if (sim_asynch_timer) {
-    pthread_attr_t attr;
-
-    sim_debug (DBG_TRC, &sim_timer_dev, "sim_start_timer_services() - starting\n");
-    pthread_cond_init (&sim_timer_startup_cond, NULL);
-    pthread_attr_init (&attr);
-    pthread_attr_setscope (&attr, PTHREAD_SCOPE_SYSTEM);
-    pthread_create (&sim_timer_thread, &attr, _timer_thread, NULL);
-    pthread_attr_destroy( &attr);
-    pthread_cond_wait (&sim_timer_startup_cond, &sim_timer_lock); /* Wait for thread to stabilize */
-    pthread_cond_destroy (&sim_timer_startup_cond);
-    }
-pthread_mutex_unlock (&sim_timer_lock);
-#endif
 }
 
 void sim_stop_timer_services (void)
@@ -3080,46 +2931,6 @@ sim_cancel (&sim_timer_units[SIM_NTIMERS]);
 sim_calb_tmr_last = sim_calb_tmr;                   /* Save calibrated timer value for display */
 sim_inst_per_sec_last = sim_timer_inst_per_sec ();  /* Save execution rate for display */
 sim_stop_time = sim_os_msec ();                     /* record when execution stopped */
-#if defined(SIM_ASYNCH_CLOCKS)
-pthread_mutex_lock (&sim_timer_lock);
-if (sim_timer_thread_running) {
-    sim_debug (DBG_TRC, &sim_timer_dev, "sim_stop_timer_services() - stopping\n");
-    pthread_cond_signal (&sim_timer_wake);
-    pthread_mutex_unlock (&sim_timer_lock);
-    pthread_join (sim_timer_thread, NULL);
-    /* Any wallclock queued events are now migrated to the normal event queue */
-    while (sim_wallclock_queue != QUEUE_LIST_END) {
-        UNIT *uptr = sim_wallclock_queue;
-        double inst_delay_d = uptr->a_due_gtime - sim_gtime ();
-        int32 inst_delay;
-
-        uptr->cancel (uptr);
-        if (inst_delay_d < 0.0)
-            inst_delay_d = 0.0;
-        /* Bound delay to avoid overflow.  */
-        /* Long delays are usually canceled before they expire */
-        if (inst_delay_d > (double)0x7FFFFFFF)
-            inst_delay_d = (double)0x7FFFFFFF;
-        inst_delay = (int32)inst_delay_d;
-        if ((inst_delay == 0) && (inst_delay_d != 0.0))
-            inst_delay = 1;     /* Minimum non-zero delay is 1 instruction */
-        _sim_activate (uptr, inst_delay);            /* queue it now */
-        }
-    }
-else
-    pthread_mutex_unlock (&sim_timer_lock);
-#endif
-}
-
-t_stat sim_timer_change_asynch (void)
-{
-#if defined(SIM_ASYNCH_CLOCKS)
-if (sim_asynch_enabled && sim_asynch_timer)
-    sim_start_timer_services ();
-else
-    sim_stop_timer_services ();
-#endif
-return SCPE_OK;
 }
 
 /* Instruction Execution rate. */
@@ -3276,57 +3087,6 @@ if (inst_delay_d > (double)0x7fffffff) {
 else
     usec_delay = 0.0;
 inst_delay = (int32)inst_delay_d;
-#if defined(SIM_ASYNCH_CLOCKS)
-if ((sim_asynch_timer) &&
-    (usec_delay > sim_idle_rate_ms*1000.0)) {
-    double d_now = sim_timenow_double ();
-    UNIT *cptr, *prvptr;
-
-    uptr->a_usec_delay = usec_delay;
-    uptr->a_due_time = d_now + (usec_delay / 1000000.0);
-    uptr->a_due_gtime = sim_gtime () + (sim_timer_inst_per_sec () * (usec_delay / 1000000.0));
-    uptr->cancel = &_sim_wallclock_cancel;              /* bind cleanup method */
-    uptr->a_is_active = &_sim_wallclock_is_active;
-    if (tmr <= SIM_NTIMERS) {                            /* Timer Unit? */
-        RTC *rtc = &rtcs[tmr];
-
-        rtc->clock_unit->cancel = &_sim_wallclock_cancel;
-        rtc->clock_unit->a_is_active = &_sim_wallclock_is_active;
-        }
-
-    sim_debug (DBG_TIM, &sim_timer_dev, "sim_timer_activate_after(%s, %.0f usecs) - queueing wallclock addition at %.6f\n",
-               sim_uname(uptr), usec_delay, uptr->a_due_time);
-
-    pthread_mutex_lock (&sim_timer_lock);
-    for (cptr = sim_wallclock_queue, prvptr = NULL; cptr != QUEUE_LIST_END; cptr = cptr->a_next) {
-        if (uptr->a_due_time < cptr->a_due_time)
-            break;
-        prvptr = cptr;
-        }
-    if (prvptr == NULL) {                           /* inserting at head */
-        uptr->a_next = QUEUE_LIST_END;              /* Temporarily mark as active */
-        if (sim_timer_thread_running) {
-            while (sim_wallclock_entry) {               /* wait for any prior entry has been digested */
-                sim_debug (DBG_TIM, &sim_timer_dev, "sim_timer_activate_after(%s, %.0f usecs) - queue insert entry %s busy waiting for 1ms\n",
-                           sim_uname(uptr), usec_delay, sim_uname(sim_wallclock_entry));
-                pthread_mutex_unlock (&sim_timer_lock);
-                sim_os_ms_sleep (1);
-                pthread_mutex_lock (&sim_timer_lock);
-                }
-            }
-        sim_wallclock_entry = uptr;
-        pthread_mutex_unlock (&sim_timer_lock);
-        pthread_cond_signal (&sim_timer_wake);      /* wake the timer thread to deal with it */
-        return SCPE_OK;
-        }
-    else {                                          /* inserting at prvptr */
-        uptr->a_next = prvptr->a_next;
-        prvptr->a_next = uptr;
-        pthread_mutex_unlock (&sim_timer_lock);
-        return SCPE_OK;
-        }
-    }
-#endif
 usec_delay = uptr->usecs_remaining;
 uptr->usecs_remaining = 0.0;
 stat = _sim_activate (uptr, inst_delay);                /* queue it now */
@@ -3559,121 +3319,10 @@ for (tmr=0; tmr<=SIM_NTIMERS; tmr++) {
 return SCPE_IERR;
 }
 
-#if defined(SIM_ASYNCH_CLOCKS)
-static t_bool _sim_wallclock_cancel (UNIT *uptr)
-{
-int32 tmr;
-t_bool b_return = FALSE;
-
-AIO_UPDATE_QUEUE;
-pthread_mutex_lock (&sim_timer_lock);
-/* If this is a clock unit, we need to cancel both this and the related timer unit */
-for (tmr=0; tmr<=SIM_NTIMERS; tmr++) {
-    RTC *rtc = &rtcs[tmr];
-
-    if (rtc->clock_unit == uptr) {
-        uptr = &sim_timer_units[tmr];
-        break;
-        }
-    }
-if (uptr->a_next) {
-    UNIT *cptr;
-
-    if (uptr == sim_wallclock_entry) {  /* Pending on the queue? */
-        sim_wallclock_entry = NULL;
-        uptr->a_next = NULL;
-        sim_debug (DBG_QUE, &sim_timer_dev, "Canceled Queue Pending Timer Event for %s\n", sim_uname(uptr));
-        }
-    else {
-        if (uptr == sim_wallclock_queue) {
-            sim_wallclock_queue = uptr->a_next;
-            uptr->a_next = NULL;
-            sim_debug (DBG_QUE, &sim_timer_dev, "Canceled Top Timer Event for %s\n", sim_uname(uptr));
-            pthread_cond_signal (&sim_timer_wake);
-            }
-        else {
-            for (cptr = sim_wallclock_queue;
-                (cptr != QUEUE_LIST_END);
-                cptr = cptr->a_next) {
-                if (cptr->a_next == (uptr)) {
-                    cptr->a_next = (uptr)->a_next;
-                    uptr->a_next = NULL;
-                    sim_debug (DBG_QUE, &sim_timer_dev, "Canceled Timer Event for %s\n", sim_uname(uptr));
-                    break;
-                    }
-                }
-            }
-        }
-    if (uptr->a_next == NULL) {         /* Was canceled? */
-        uptr->a_due_time = uptr->a_due_gtime = uptr->a_usec_delay = 0;
-        uptr->cancel = NULL;
-        uptr->a_is_active = NULL;
-        if (tmr <= SIM_NTIMERS) {                        /* Timer Unit? */
-            RTC *rtc = &rtcs[tmr];
-
-            rtc->clock_unit->cancel = NULL;
-            rtc->clock_unit->a_is_active = NULL;
-            }
-        b_return = TRUE;
-        }
-    }
-pthread_mutex_unlock (&sim_timer_lock);
-return b_return;
-}
-
-static t_bool _sim_wallclock_is_active (UNIT *uptr)
-{
-int32 tmr;
-
-if (uptr->a_next)
-    return TRUE;
-/* If this is a clock unit, we need to examine the related timer unit instead */
-for (tmr=0; tmr<=SIM_NTIMERS; tmr++) {
-    RTC *rtc = &rtcs[tmr];
-
-    if (rtc->clock_unit == uptr)
-        return (sim_timer_units[tmr].a_next != NULL);
-    }
-return FALSE;
-}
-#endif /* defined(SIM_ASYNCH_CLOCKS) */
-
 int32 _sim_timer_activate_time (UNIT *uptr)
 {
 UNIT *cptr;
 int32 tmr;
-
-#if defined(SIM_ASYNCH_CLOCKS)
-if (uptr->a_is_active == &_sim_wallclock_is_active) {
-    double d_result;
-
-    pthread_mutex_lock (&sim_timer_lock);
-    if (uptr == sim_wallclock_entry) {
-        d_result = uptr->a_due_gtime - sim_gtime ();
-        if (d_result < 0.0)
-            d_result = 0.0;
-        if (d_result > (double)0x7FFFFFFE)
-            d_result = (double)0x7FFFFFFE;
-        pthread_mutex_unlock (&sim_timer_lock);
-        return ((int32)d_result) + 1;
-        }
-    for (cptr = sim_wallclock_queue;
-         cptr != QUEUE_LIST_END;
-         cptr = cptr->a_next)
-        if (uptr == cptr) {
-            d_result = uptr->a_due_gtime - sim_gtime ();
-            if (d_result < 0.0)
-                d_result = 0.0;
-            if (d_result > (double)0x7FFFFFFE)
-                d_result = (double)0x7FFFFFFE;
-            pthread_mutex_unlock (&sim_timer_lock);
-            return ((int32)d_result) + 1;
-            }
-    pthread_mutex_unlock (&sim_timer_lock);
-    }
-if (uptr->a_next)
-    return uptr->a_event_time + 1;
-#endif /* defined(SIM_ASYNCH_CLOCKS) */
 
 if (uptr->cancel == &_sim_coschedule_cancel) {
     for (tmr=0; tmr<=SIM_NTIMERS; tmr++) {
@@ -3721,38 +3370,6 @@ if (!sim_is_active (uptr)) {
     sim_debug (DBG_QUE, &sim_timer_dev, "sim_timer_activate_time_usecs(%s) - not active\n", sim_uname (uptr));
     return result;
     }
-#if defined(SIM_ASYNCH_CLOCKS)
-if (uptr->a_is_active == &_sim_wallclock_is_active) {
-    pthread_mutex_lock (&sim_timer_lock);
-    if (uptr == sim_wallclock_entry) {
-        result = uptr->a_due_gtime - sim_gtime ();
-        if (result < 0.0)
-            result = 0.0;
-        pthread_mutex_unlock (&sim_timer_lock);
-        result = uptr->usecs_remaining + (1000000.0 * (result / sim_timer_inst_per_sec ())) + 1;
-        sim_debug (DBG_QUE, &sim_timer_dev, "sim_timer_activate_time_usecs(%s) wallclock_entry - %.3f usecs, inst_per_sec=%.0f\n", sim_uname (uptr), result, sim_timer_inst_per_sec ());
-        return result;
-        }
-    for (cptr = sim_wallclock_queue;
-         cptr != QUEUE_LIST_END;
-         cptr = cptr->a_next)
-        if (uptr == cptr) {
-            result = uptr->a_due_gtime - sim_gtime ();
-            if (result < 0.0)
-                result = 0.0;
-            pthread_mutex_unlock (&sim_timer_lock);
-            result = uptr->usecs_remaining + (1000000.0 * (result / sim_timer_inst_per_sec ())) + 1;
-            sim_debug (DBG_QUE, &sim_timer_dev, "sim_timer_activate_time_usecs(%s) wallclock - %.3f usecs, inst_per_sec=%.0f\n", sim_uname (uptr), result, sim_timer_inst_per_sec ());
-            return result;
-            }
-    pthread_mutex_unlock (&sim_timer_lock);
-    }
-if (uptr->a_next) {
-    result = uptr->usecs_remaining + (1000000.0 * (uptr->a_event_time / sim_timer_inst_per_sec ())) + 1;
-    sim_debug (DBG_QUE, &sim_timer_dev, "sim_timer_activate_time_usecs(%s) asynch - %.3f usecs, inst_per_sec=%.0f\n", sim_uname (uptr), result, sim_timer_inst_per_sec ());
-    return result;
-    }
-#endif /* defined(SIM_ASYNCH_CLOCKS) */
 
 if (uptr->cancel == &_sim_coschedule_cancel) {
     for (tmr=0; tmr<=SIM_NTIMERS; tmr++) {
@@ -3921,6 +3538,7 @@ for (tmr=0; tmr<=SIM_NTIMERS; tmr++) {
         rtc->calib_initializations = 1;
     }
 sim_inst_per_sec_last = sim_precalibrate_ips;
+AIO_SET_INTERRUPT_LATENCY(sim_precalibrate_ips);           /* set interrrupt latency */
 sim_idle_stable = 0;
 sim_switches = saved_switches;
 sim_debug (SIM_DBG_INIT, &sim_scp_dev, "Precalibration Rate: %s %s Per Sec\n", sim_fmt_numeric (sim_inst_per_sec_last), sim_vm_interval_units);

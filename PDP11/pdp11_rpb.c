@@ -32,7 +32,7 @@
                         pdp11_rp.c has disks attached to RP.
                         The RP and RPB disk controllers need to be attached to
                         different Massbuses.
-   13-Mar-17    RMS     Annotated intentional fall through in switch
+q   13-Mar-17    RMS     Annotated intentional fall through in switch
    23-Oct-13    RMS     Revised for new boot setup routine
    06-Mar-11    MP      Converted to using sim_disk library and refactored 
                         for Asynch I/O.
@@ -558,7 +558,8 @@ static uint16 rper2[RP_NUMDR] = { 0 };                         /* error status 2
 static uint16 rper3[RP_NUMDR] = { 0 };                         /* error status 3 */
 static uint16 rpec1[RP_NUMDR] = { 0 };                         /* ECC correction 1 */
 static uint16 rpec2[RP_NUMDR] = { 0 };                         /* ECC correction 2 */
-static uint16 rpxbc[RP_NUMDR] = { 0 };                         /* Byte Count Copy */
+static int32 rpxbc[RP_NUMDR] = { 0 };                          /* Byte Count Copy */
+static int32 rpwait[RP_NUMDR] = { 0 };                         /* Completion Delay */
 static int32 rp_stopioe = 1;                                   /* stop on error */
 static int32 rp_swait = 26;                                    /* seek time */
 static int32 rp_rwait = 10;                                    /* rotate time */
@@ -609,6 +610,8 @@ static REG rp_reg[] = {
     { BRDATADF (EC2,              rpec2, DEV_RDX, 16, RP_NUMDR, "ECC syndrome 2", rp_ec2_bits) },
     { BRDATADF (MR,                rpmr, DEV_RDX, 16, RP_NUMDR, "maintenance register", rp_mr_bits) },
     { BRDATAD  (MR2,              rmmr2, DEV_RDX, 16, RP_NUMDR, "maintenance register 2 (RM only)") },
+    { BRDATAD  (XBC,              rpxbc, DEV_RDX, 32, RP_NUMDR, "current I/O transfer byte count") },
+    { BRDATAD  (WAIT,            rpwait, DEV_RDX, 32, RP_NUMDR, "current I/O delay time") },
     { DRDATAD  (STIME,         rp_swait, 24,                    "seek time, per cylinder"), REG_NZ + PV_LEFT },
     { DRDATAD  (RTIME,         rp_rwait, 24,                    "rotational delay"), REG_NZ + PV_LEFT },
     { URDATA   (CAPAC, rp_unit[0].capac, 10, T_ADDR_W, 0, 
@@ -984,7 +987,9 @@ switch (fnc) {                                          /* case on function */
             break;
             }
         rpds[drv] = (rpds[drv] & ~DS_RDY) | DS_PIP;     /* set positioning */
-        sim_activate (uptr, rp_swait);                  /* time operation */
+        uptr->iostarttime = sim_grtime();
+        rpwait[drv] = rp_swait;                         /* actual delay managed in rp_svc */
+        rp_svc (uptr);                                  /* start top end activity */
         return SCPE_OK;
 
     case FNC_UNLOAD:                                    /* unload */
@@ -1013,8 +1018,10 @@ switch (fnc) {                                          /* case on function */
         t = abs (dc - uptr->CYL);                       /* cyl diff */
         if (t == 0)                                     /* min time */
             t = 1;
-        sim_activate (uptr, rp_swait * t);              /* schedule */
+        uptr->iostarttime = sim_grtime();
+        rpwait[drv] = rp_swait * t;                     /* actual delay managed in rp_svc */
         uptr->CYL = dc;                                 /* save cylinder */
+        rp_svc (uptr);                                  /* start top end activity */
         return SCPE_OK;
 
     case FNC_WRITEH:                                    /* write headers */
@@ -1033,7 +1040,9 @@ switch (fnc) {                                          /* case on function */
             break;
             }
         rpds[drv] = rpds[drv] & ~DS_RDY;                /* clear drive rdy */
-        sim_activate (uptr, rp_rwait + (rp_swait * abs (dc - uptr->CYL)));
+        uptr->iostarttime = sim_grtime();
+        rpwait[drv] = rp_rwait + (rp_swait * abs (dc - uptr->CYL));
+        rp_svc (uptr);                                  /* start top end activity */
         uptr->CYL = dc;                                 /* save cylinder */
         return SCPE_OK;
 
@@ -1061,12 +1070,13 @@ return rp_reset (dptr);
 void rp_io_complete (UNIT *uptr, t_stat status)
 {
 DEVICE *dptr = find_dev_from_unit (uptr);
+int32 drv = (int)(uptr - dptr->units);
 
-sim_debug(DBG_TRC, dptr, "rp_io_complete(%s%d, status=%d)\n", dptr->name, (int)(uptr - dptr->units), status);
+sim_debug(DBG_TRC, dptr, "rp_io_complete(%s%d, status=%d)\n", dptr->name, drv, status);
 uptr->io_status = status;
 uptr->io_complete = 1;
 /* Initiate Bottom End processing */
-sim_activate (uptr, 0);
+sim_activate_notbefore (uptr, uptr->iostarttime+rpwait[drv]);
 }
 
 /* Service unit timeout
@@ -1100,33 +1110,34 @@ if ((uptr->flags & UNIT_ATT) == 0) {                    /* not attached? */
 if (!uptr->io_complete) { /* Top End (I/O Initiation) Processing */
     switch (fnc) {                                      /* case on function */
 
+        /* Functions having no Top or Bottom since they are complete at GO time */
+        case FNC_RELEASE:                               /* port release */
+        case FNC_DCLR:                                  /* drive clear */
+        case FNC_NOP:                                   /* no operation */
+        case FNC_PRESET:                                /* read-in preset */
+        case FNC_PACK:                                  /* pack acknowledge */
+        case FNC_UNLOAD:                                /* unload */
+            return SCPE_IERR;                           /* should NEVER happen */
+
+        /* Functions which don't actually transfer data, but don't complete instantly */
         case FNC_OFFSET:                                /* offset */
-            rp_update_ds (DS_OFM | DS_ATA, drv);
-            break;
-
         case FNC_RETURN:                                /* return to centerline */
-            rpds[drv] = rpds[drv] & ~DS_OFM;            /* clear offset, set attn */
-            rp_update_ds (DS_ATA, drv);
-            break;  
-
         case FNC_RECAL:                                 /* recalibrate */
         case FNC_SEARCH:                                /* search */
         case FNC_SEEK:                                  /* seek */
-            rp_update_ds (DS_ATA, drv);
-            break;
+            rp_io_complete (uptr, 0);                   /* delay the bottom half appropriately */
+            return SCPE_OK;
 
         case FNC_WRITE:                                 /* write */
             if (uptr->flags & UNIT_WPRT) {              /* write locked? */
-                rp_set_er (ER1_WLE, drv);               /* set drive error */
-                mba_set_exc (dibp->ba);                 /* set exception */
-                rp_update_ds (DS_ATA, drv);             /* set attn */
+                rp_io_complete (uptr, 0);               /* delay the bottom half appropriately */
                 return SCPE_OK;
             }
             /* fall through */
         case FNC_WCHK:                                  /* write check */
         case FNC_READ:                                  /* read */
         case FNC_READH:                                 /* read headers */
-            mbc = rpxbc[drv] = (uint16)mba_get_bc (dibp->ba);/* get byte count */
+            mbc = rpxbc[drv] = mba_get_bc (dibp->ba);   /* get byte count */
             wc = (mbc + 1) >> 1;                        /* convert to words */
             if ((da + wc) > uptr->capac) {              /* disk overrun? */
                 rp_set_er (ER1_AOE, drv);               /* set err */
@@ -1153,29 +1164,45 @@ if (!uptr->io_complete) { /* Top End (I/O Initiation) Processing */
                 sim_disk_rdsect_a (uptr, da/RP_NUMWD, (uint8 *)rpxb[drv], (t_seccnt*)&uptr->sectsread, awc/RP_NUMWD, rp_io_complete);
                 return SCPE_OK;
                 }                                       /* end if read */
-
-        case FNC_WRITEH:                                /* write headers stub */
-            mba_set_don (dibp->ba);                     /* set done */
-            rp_update_ds (0, drv);                      /* update ds */
-            break;
-            }                                           /* end case func */
+        }
     }
 else { /* Bottom End (After I/O processing) */
     uptr->io_complete = 0;
     err = uptr->io_status;
 
     switch (fnc) {                                      /* case on function */
-        /* Functions having no Bottom since they are complete in the Top half */
-        case FNC_OFFSET:                                /* offset */
-        case FNC_RETURN:                                /* return to centerline */
+        /* Functions having no Bottom since they are complete in the Top half (or GO time) */
         case FNC_UNLOAD:                                /* unload */
+            return SCPE_IERR;                           /* should NEVER happen */
+
+        case FNC_OFFSET:                                /* offset */
+            rp_update_ds (DS_OFM | DS_ATA, drv);
+            break;
+
+        case FNC_RETURN:                                /* return to centerline */
+            rpds[drv] = rpds[drv] & ~DS_OFM;            /* clear offset, set attn */
+            rp_update_ds (DS_ATA, drv);
+            break;  
+
         case FNC_RECAL:                                 /* recalibrate */
         case FNC_SEARCH:                                /* search */
         case FNC_SEEK:                                  /* seek */
+            rp_update_ds (DS_ATA, drv);
+            break;
+
         case FNC_WRITEH:                                /* write headers stub */
-            return SCPE_IERR;                           /* should NEVER happen */
+            mba_set_don (dibp->ba);                     /* set done */
+            rp_update_ds (0, drv);                      /* update ds */
+            break;
 
         case FNC_WRITE:                                 /* write */
+            if (uptr->flags & UNIT_WPRT) {              /* write locked? */
+                rp_set_er (ER1_WLE, drv);               /* set drive error */
+                mba_set_exc (dibp->ba);                 /* set exception */
+                rp_update_ds (DS_ATA, drv);             /* set attn */
+                return SCPE_OK;
+            }
+            /* fall through */
         case FNC_WCHK:                                  /* write check */
         case FNC_READ:                                  /* read */
         case FNC_READH:                                 /* read headers */

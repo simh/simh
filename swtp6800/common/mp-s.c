@@ -26,6 +26,8 @@
     MODIFICATIONS:
 
         28 May 22 -- Roberto Sancho Villa (RSV) fixes for DEL and BS
+        08 Dec 26 -- Steve Swales: SET MP-S RAW passes every output byte to
+                     the console, for terminals that use control codes
 
     NOTES:
 
@@ -55,6 +57,18 @@
      
         A read to the data port gets the buffered character, a write
         to the data port writes the character to the device.
+
+        Output filtering (SET MP-S FILTER | RAW):
+        FILTER (default) sends only printable characters, CR and LF to the
+        console; DC1-DC4 turn the paper tape reader and punch on and off and
+        all other control characters are discarded.
+        RAW sends every byte to the console, so terminals that act on
+        control codes work: the SWTPC CT-1024 ($10 home, $15 and $16 erase,
+        BS, BEL) and ANSI terminals (ESC sequences). An external terminal
+        emulator on a telnet console can then also see DC1-DC4 and run its
+        own cassette (AC-30) emulation. DC1/DC3 still control the reader when
+        a file is attached to PTR, and DC2/DC4 the punch when a file is
+        attached to PTP; those codes are not passed to the console.
 */
 
 #include    <stdio.h>
@@ -63,6 +77,8 @@
 
 #define UNIT_V_TTY  (UNIT_V_UF)         // TTY or ANSI mode
 #define UNIT_TTY   (1 << UNIT_V_TTY)
+#define UNIT_V_RAW  (UNIT_V_UF + 1)     // pass all output to the console
+#define UNIT_RAW   (1 << UNIT_V_RAW)
 
 #define RXF     0x01
 #define TXE     0x02
@@ -112,6 +128,8 @@ REG sio_reg[] = {
 MTAB sio_mod[] = {
     { UNIT_TTY, UNIT_TTY, "TTY", "TTY", NULL },
     { UNIT_TTY, 0, "ANSI", "ANSI", NULL },
+    { UNIT_RAW, UNIT_RAW, "RAW", "RAW", NULL },
+    { UNIT_RAW, 0, "FILTER", "FILTER", NULL },
     { 0 }
 };
 
@@ -324,6 +342,19 @@ int32 sio0d(int32 io, int32 data)
             return (odata = sio_unit.buf); // return next char
         }
     } else {                            // data register write
+        if (sio_unit.flags & UNIT_RAW) { // RAW: tape codes only if attached
+            int32 ptr_att = (ptr_unit.flags & UNIT_ATT) != 0;
+            int32 ptp_att = (ptp_unit.flags & UNIT_ATT) != 0;
+            if (!(((data == 0x11 || data == 0x13) && ptr_att) ||
+                  ((data == 0x12 || data == 0x14) && ptp_att))) {
+                sim_putchar(data & BYTEMASK); // everything else to console
+                if (ptp_flag && ptp_att) { // PTP enabled & attached?
+                    putc(data, ptp_unit.fileref);
+                    ptp_unit.pos++;     // step character counter
+                }
+                return (odata = 0);
+            }
+        }                               // FILTER, or a tape code: as before
         if (isprint(data) || data == '\r' || data == '\n') { // printable?
             sim_putchar(data);          // print character on console
             if (ptp_flag && ptp_unit.flags & UNIT_ATT) { // PTP enabled & attached?
